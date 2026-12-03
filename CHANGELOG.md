@@ -8,6 +8,11 @@ features and may change behavior; a patch version only fixes). Commits follow
 
 ## [Unreleased]
 
+### Fixed
+
+- The Codex status bar shows the model and reasoning effort from the latest
+  recorded session settings or turn, including after a model switch.
+
 ## [0.6.2] - 2026-11-27
 
 ### Fixed

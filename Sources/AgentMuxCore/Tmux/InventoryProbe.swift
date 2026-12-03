@@ -28,6 +28,7 @@ public enum InventoryProbe {
         return """
         T=\(binary)
         tm() { "$T" \(flags) "$@"; }
+        \(codexModelReader)
         echo "@@begin 1 \(nonce)"
         echo "@@uid $(id -u 2>/dev/null)"
         echo "@@os $(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d '"' | head -n 1)"
@@ -344,14 +345,8 @@ public enum InventoryProbe {
                 r7=$(printf '%s' "$rl" | jq -r '[.primary,.secondary]|map(select(.!=null and .window_minutes!=null and .window_minutes>1440))|last|.resets_at // empty' 2>/dev/null)
                 { [ -n "$h5" ] || [ -n "$d7" ]; } && echo "@@limits $cpane - ${h5:--} ${d7:--} ${r5:--} ${r7:--}"
               fi
-              # Model: session_meta first line is cheapest; fall back to the most
-              # recent turn_context in a bounded tail for sessions whose model
-              # changed mid-run. Metadata only.
-              cmodel=$(head -n 1 "$crf" 2>/dev/null | jq -r '.payload.model? // .payload.base_instructions.provenance.model? // empty' 2>/dev/null)
-              [ -z "$cmodel" ] && cmodel=$(tail -n 3000 "$crf" 2>/dev/null | jq -r 'select((.payload.type?)=="turn_context") | .payload.model? // empty' 2>/dev/null | grep -v '^$' | tail -n 1)
-              # Effort = the configured reasoning effort for this CODEX_HOME.
-              ceffort=$(grep -E '^[[:space:]]*model_reasoning_effort' "${pch:-$HOME/.codex}/config.toml" 2>/dev/null | head -n 1 | sed 's/.*=[[:space:]]*//; s/["[:space:]]//g')
-              [ -n "$cmodel" ] && echo "@@model $cpane $cmodel ${ceffort:--}"
+              cmodel=$(codex_model "$crf" "${pch:-$HOME/.codex}/config.toml")
+              [ -n "$cmodel" ] && printf '@@model %s %s\\n' "$cpane" "$cmodel"
             fi
             # Codex writes no error to its rollout; its screen shows one as a
             # "■ " history line. One after the last "• " output line means the
@@ -425,6 +420,40 @@ public enum InventoryProbe {
 
         """
     }
+
+    /// A settings change may be recorded before the next turn. Read the latest
+    /// of either kind and keep its model and effort together.
+    static let codexModelReader = #"""
+    codex_model() (
+      runtime=$(tac "$1" 2>/dev/null | head -n 3000 | jq -nRr '
+        def token: strings | select(length > 0 and (test("[[:space:][:cntrl:]]") | not));
+        first(
+          inputs | fromjson? | objects
+          | (if .type == "turn_context" then
+               .payload | [.model, .effort]
+             elif .type == "event_msg" and .payload.type == "thread_settings_applied" then
+               .payload.thread_settings | [.model, .reasoning_effort]
+             else empty end)?
+          | select(.[0] | token)
+          | .[0] + " " + ((.[1] | token) // "-")
+        )
+      ' 2>/dev/null)
+      if [ -n "$runtime" ]; then
+        printf '%s\n' "$runtime"
+        return 0
+      fi
+
+      # Legacy fallback for rollouts without recent runtime model metadata.
+      model=$(head -n 1 "$1" 2>/dev/null | jq -r '
+        select(.type == "session_meta")
+        | (.payload.model? // .payload.base_instructions.provenance.model? // empty)
+        | strings | select(length > 0 and (test("[[:space:][:cntrl:]]") | not))
+      ' 2>/dev/null)
+      [ -n "$model" ] || return 0
+      effort=$(sed -nE 's/^[[:space:]]*model_reasoning_effort[[:space:]]*=[[:space:]]*"([a-z]+)".*/\1/p' "$2" 2>/dev/null | head -n 1)
+      printf '%s %s\n' "$model" "${effort:--}"
+    )
+    """#
 
     /// Parses the output of `RemoteCommand.script` running `script(tmux:nonce:)`.
     public static func parse(_ output: String, nonce: String) throws -> InventorySnapshot {
