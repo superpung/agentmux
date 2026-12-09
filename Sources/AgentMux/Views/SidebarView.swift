@@ -195,8 +195,8 @@ struct SidebarView: View {
 
     @ViewBuilder private func rowMenu(_ agent: AgentEntry) -> some View {
         if model.pendingNudges[agent.ref] != nil {
-            Button("Continue Now") { model.sendNudgeNow(agent.ref) }
-            Button("Cancel Auto-continue") { model.cancelNudge(agent.ref) }
+            Button("Send Now") { model.sendNudgeNow(agent.ref) }
+            Button("Cancel Scheduled Send") { model.cancelNudge(agent.ref) }
             Divider()
         }
         Button(model.isPinned(agent.identityKey) ? "Unpin" : "Pin") {
@@ -427,7 +427,7 @@ private struct AgentRow: View {
             TwoLineRow {
                 HStack(spacing: 4) {
                     Text(model.customName(entry.identityKey) ?? entry.title)
-                    if model.autoMode.entries[entry.ref] != nil {
+                    if model.autoMode.entries[entry.ref] != nil || model.recoveryRules(for: entry.ref).contains(where: \.enabled) {
                         Image(systemName: "bolt.fill").font(.caption2).foregroundStyle(.orange)
                             .help("Auto mode on for this agent")
                     }

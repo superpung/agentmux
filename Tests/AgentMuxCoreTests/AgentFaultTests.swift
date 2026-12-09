@@ -18,15 +18,17 @@ import Testing
         #expect(!f.isRetryable)
     }
 
-    @Test func claudeConnectionAndServerErrorsAreRetryable() throws {
+    @Test func onlyClassifiedConnectionAndServerErrorsAreRetryable() throws {
         // "API Error: EPROTO: The TLS handshake failed" / "Connection lost mid-response".
-        let tls = try #require(fault("claude unknown - - - 1791690000"))
+        let tls = try #require(fault("claude connection_error - - - 1791690000"))
         #expect(tls.kind == .error && tls.isRetryable && tls.summary == "Connection error")
         #expect(tls.occurredAt == 1_791_690_000)
-        let lost = try #require(fault("claude server_error - - - -"))
-        #expect(lost.kind == .error && lost.isRetryable)
-        // A 429 without a rejected quota is a transient rate limit.
-        #expect(fault("claude rate_limit - - - -")?.isRetryable == true)
+        #expect(tls.scenario == .connectionError)
+        let lost = try #require(fault("claude service_error - - - -"))
+        #expect(lost.kind == .error && lost.isRetryable && lost.scenario == .serviceError)
+        #expect(fault("claude unknown - - - -")?.isRetryable == false)
+        #expect(fault("claude api_error - - - -")?.isRetryable == false)
+        #expect(fault("claude rate_limit - - - -")?.isRetryable == false)
     }
 
     @Test func claudeAuthAndBadRequestsAreNotRetried() {
@@ -37,10 +39,44 @@ import Testing
 
     @Test func codexClasses() {
         #expect(fault("codex usage_limit - - - -")?.kind == .usageLimit)
-        #expect(fault("codex error - - - -")?.isRetryable == true)
+        #expect(fault("codex error - - - -")?.isRetryable == false)
+        #expect(fault("codex connection_error - - - -")?.isRetryable == true)
         #expect(fault("codex fatal - - - -")?.isRetryable == false)
+        #expect(fault("codex content_restricted - - - -")?.scenario == .contentRestricted)
+        #expect(fault("codex content_restricted - - - -")?.isRetryable == false)
         #expect(fault("other error") == nil)
         #expect(fault("claude") == nil)
+    }
+
+    @Test func aNewStopReasonInvalidatesThePendingOccurrence() throws {
+        let connection = try #require(fault("codex connection_error - - - -"))
+        let restriction = try #require(fault("codex content_restricted - - - -"))
+        #expect(!connection.isSameOccurrence(as: restriction))
+        var tracker = FaultTracker()
+        let now = Date()
+        _ = tracker.update(["%6": connection], now: now)
+        tracker.abandon("%6")
+        #expect(tracker.update(["%6": restriction], now: now + 1)["%6"] == restriction)
+    }
+
+    @Test func legacyAutomationRulesRemainLimitedToOperationalStops() throws {
+        let connection = try #require(fault("codex connection_error - - - -"))
+        let service = try #require(fault("codex service_error - - - -"))
+        let restriction = try #require(fault("codex content_restricted - - - -"))
+        for scenario in AgentFault.Scenario.allCases {
+            let rule = AgentAutomationRule(scenario: scenario, action: .sendMessage, message: "continue")
+            let persisted = try JSONEncoder().encode(rule)
+            let restored = try JSONDecoder().decode(AgentAutomationRule.self, from: persisted)
+            #expect(restored.isValid == scenario.allowsMessage)
+            let operationalFault = scenario == .serviceError ? service : connection
+            #expect(restored.messageToSend(after: operationalFault) == (restored.isValid ? "continue" : nil))
+            #expect(restored.messageToSend(after: restriction) == nil)
+        }
+        let paused = AgentAutomationRule(scenario: .connectionError, action: .sendMessage,
+                                         message: "continue after the connection recovers", enabled: false)
+        #expect(paused.isValid && paused.messageToSend(after: connection) == nil)
+        let notify = AgentAutomationRule(scenario: .contentRestricted, action: .notify)
+        #expect(notify.isValid && notify.messageToSend(after: restriction) == nil)
     }
 
     @Test func probeLineParses() throws {
@@ -66,48 +102,6 @@ import Testing
         #expect(fault("claude unknown - - - 1793270956 -")?.progressAt == nil)
         #expect(fault("claude unknown - - - 1793270956")?.progressAt == nil)
         #expect(fault("codex error - - - - 1793270100")?.progressAt == 1_793_270_100)
-    }
-
-    /// research-report (xp01, 2026-10-29): each "continue" got it working
-    /// again for 6, 26 and 7 minutes before the next connection error, but
-    /// a count that only a finished turn reset ran out on the fourth error.
-    /// Real error and last-tool-result times, from the replayed probe.
-    @Test func progressBetweenErrorsStartsTheCountOver() {
-        let errors = [(1_793_268_189, 1_793_268_077), (1_793_268_586, 1_793_268_541),
-                      (1_793_270_215, 1_793_270_199), (1_793_270_956, 1_793_270_927)]
-        var tries = ContinueTries()
-        var numbers: [Int] = []
-        for (at, progress) in errors {
-            let fault = AgentFault(kind: .error, code: "unknown", occurredAt: at, isRetryable: true, progressAt: progress)
-            let next = tries.next("xp01/%51", for: fault)
-            numbers.append(next)
-            tries.record("xp01/%51", count: next, for: fault)
-        }
-        #expect(numbers == [1, 1, 1, 1])
-    }
-
-    @Test func failingAgainWithoutProgressCountsInARow() {
-        var tries = ContinueTries()
-        var numbers: [Int] = []
-        for at in 0..<4 {
-            // The same last tool call each time: the continue got nowhere.
-            let fault = AgentFault(kind: .error, occurredAt: 1000 + at * 60, isRetryable: true, progressAt: 900)
-            let next = tries.next("t/%1", for: fault)
-            numbers.append(next)
-            tries.record("t/%1", count: next, for: fault)
-        }
-        #expect(numbers == [1, 2, 3, 4])
-        // No tool call known on either side counts in a row too.
-        var plain = ContinueTries()
-        plain.record("t/%2", count: 1, for: AgentFault(kind: .error, isRetryable: true))
-        #expect(plain.next("t/%2", for: AgentFault(kind: .error, isRetryable: true, progressAt: 900)) == 2)
-        #expect(plain.next("t/%2", for: AgentFault(kind: .error, isRetryable: true)) == 2)
-        // Once the agent gets work done again (the user stepped in), tries resume.
-        #expect(tries.next("t/%1", for: AgentFault(kind: .error, isRetryable: true, progressAt: 2000)) == 1)
-        // A turn that ends without a fault starts over as well.
-        tries.record("t/%1", count: 3, for: AgentFault(kind: .error, isRetryable: true, progressAt: 2000))
-        tries.reset("t/%1")
-        #expect(tries.next("t/%1", for: AgentFault(kind: .error, isRetryable: true, progressAt: 2000)) == 1)
     }
 
     @Test func trackerReportsEachOccurrenceOnce() throws {
@@ -143,6 +137,7 @@ import Testing
         let t0 = Date(timeIntervalSince1970: 1_000_000)
         let codex = try #require(fault("codex error - - - -"))
         _ = tracker.update(["%6": codex], now: t0)
+        tracker.noteNudge("%6", at: t0 + 1)
         tracker.abandon("%6")
         #expect(tracker.update(["%6": codex], now: t0 + 1000).isEmpty)
         #expect(tracker.isHandled("%6"))

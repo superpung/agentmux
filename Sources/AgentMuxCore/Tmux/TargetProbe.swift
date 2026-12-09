@@ -8,7 +8,8 @@ public enum TargetProbe {
         target: TargetConfig,
         options: SSHOptions = SSHOptions(),
         timeoutSeconds: Int = 20,
-        approvalAgents: [String: AgentApproval.Agent] = [:]
+        approvalAgents: [String: AgentApproval.Agent] = [:],
+        terminalRules: [TerminalRuleProbe.Watch] = []
     ) async -> Result<InventorySnapshot, RemoteFailure> {
         let tmux: TmuxInvocation
         do {
@@ -18,7 +19,7 @@ public enum TargetProbe {
         }
         let nonce = makeNonce()
         let output = await RemoteScript.run(
-            InventoryProbe.script(tmux: tmux, nonce: nonce, approvalAgents: approvalAgents),
+            InventoryProbe.script(tmux: tmux, nonce: nonce, approvalAgents: approvalAgents, terminalRules: terminalRules),
             host: host, target: target, options: options, timeoutSeconds: timeoutSeconds
         )
         return output.flatMap { text in

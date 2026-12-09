@@ -14,6 +14,8 @@ import Testing
         #expect(AgentNudge.script("continue", paneID: "%1", quietSeconds: 30, tmux: argv) != nil)
         #expect(AgentNudge.script("  ", paneID: "%1", quietSeconds: 30, tmux: argv) == nil)
         #expect(AgentNudge.script("a\nb", paneID: "%1", quietSeconds: 30, tmux: argv) == nil)
+        #expect(AgentNudge.script("/model", paneID: "%1", quietSeconds: 30, tmux: argv) == nil)
+        #expect(AgentNudge.script("a\u{001B}b", paneID: "%1", quietSeconds: 30, tmux: argv) == nil)
         #expect(AgentNudge.script("continue", paneID: "1; rm -rf /", quietSeconds: 30, tmux: argv) == nil)
         #expect(AgentNudge.script(String(repeating: "x", count: 501), paneID: "%1", quietSeconds: 30, tmux: argv) == nil)
     }
@@ -23,10 +25,94 @@ import Testing
         #expect((try? AgentNudge.parse("BUSY").get()) == .busy)
         #expect((try? AgentNudge.parse("GONE").get()) == .gone)
         #expect((try? AgentNudge.parse("DRAFT").get()) == .draft)
+        #expect((try? AgentNudge.parse("CHANGED").get()) == .changed)
         guard case let .failure(failure) = AgentNudge.parse("ERR: could not type the message") else {
             Issue.record("expected failure"); return
         }
         #expect(failure.detail == "could not type the message")
+    }
+
+    @Test func expectedStopRequiresARecognizedTransientFault() {
+        for scenario in AgentFault.Scenario.allCases {
+            let expected = AgentNudge.ExpectedStop(agent: .init(pid: 60, startTicks: 10),
+                                                   kind: .codex, serverPID: 50, serverStart: 9,
+                                                   containerID: nil, scenario: scenario)
+            let script = AgentNudge.script("continue", paneID: "%1", quietSeconds: 30, tmux: ["tmux"], expected: expected)
+            #expect((script != nil) == (scenario == .connectionError || scenario == .serviceError))
+        }
+        let literal = AgentNudge.ExpectedStop(agent: .init(pid: 60, startTicks: 10), kind: .codex,
+                                              serverPID: 50, serverStart: 9, containerID: nil,
+                                              scenario: .contentRestricted, matchText: "This content can’t be shown")
+        #expect(AgentNudge.script("continue", paneID: "%1", quietSeconds: 30,
+                                  tmux: ["tmux"], expected: literal) != nil)
+    }
+
+    @Test func guardedSendRechecksTheFaultAndAgentBeforeSubmitting() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("guarded-nudge-\(UUID().uuidString)")
+        let proc = dir.appendingPathComponent("proc")
+        let process = proc.appendingPathComponent("60")
+        try FileManager.default.createDirectory(at: process, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try "codex\n".write(to: process.appendingPathComponent("comm"), atomically: true, encoding: .utf8)
+        var fields = Array(repeating: "0", count: 20)
+        fields[0] = "S"
+        fields[2] = "60"
+        fields[5] = "60"
+        fields[19] = "10"
+        try "60 (codex) \(fields.joined(separator: " "))\n".write(
+            to: process.appendingPathComponent("stat"), atomically: true, encoding: .utf8)
+        try Data("TMUX_PANE=%1\0".utf8).write(to: process.appendingPathComponent("environ"))
+        let connection = "■ Stream disconnected before completion: connection reset by peer\n›\n"
+        let restricted = "ⓘThis content can’t be shown\n›\n"
+
+        func run(screen: String, afterTyping: String? = nil, ticks: Int = 10,
+                 scenario: AgentFault.Scenario = .connectionError,
+                 matchText: String? = nil) throws -> (AgentNudge.Outcome, String) {
+            let initial = ShellQuote.word(screen)
+            let final = ShellQuote.word(afterTyping ?? screen)
+            let received = dir.appendingPathComponent(UUID().uuidString)
+            let output = ShellQuote.word(received.path)
+            let fakeTmux = """
+            case "$1" in
+              display-message)
+                case "$*" in *'#{pane_current_command}'*)
+                  case "$*" in *'#{start_time}'*) echo '50 9 0 codex' ;; *) echo codex ;; esac ;;
+                *) echo @1 ;;
+                esac ;;
+              list-clients) ;;
+              capture-pane)
+                if [ -e \(output) ]; then printf '%s' \(final); else printf '%s' \(initial); fi ;;
+              send-keys) printf '%s\\n' "$*" >> \(output) ;;
+            esac
+            """
+            let expected = AgentNudge.ExpectedStop(agent: .init(pid: 60, startTicks: ticks), kind: .codex,
+                                                   serverPID: 50, serverStart: 9, containerID: nil,
+                                                   scenario: scenario, matchText: matchText)
+            let script = try #require(AgentNudge.script("please resume", paneID: "%1", quietSeconds: 30,
+                                                        tmux: ["/bin/sh", "-c", fakeTmux, "tmux"],
+                                                        expected: expected, processRoot: proc.path))
+            let verdict = try AgentNudge.parse(Self.sh(script, remote: true)).get()
+            let keys = (try? String(contentsOf: received, encoding: .utf8)) ?? ""
+            return (verdict, keys)
+        }
+
+        let valid = try run(screen: connection)
+        #expect(valid.0 == .sent && valid.1.contains("-l -- please resume") && valid.1.contains("Enter"))
+        let blocked = try run(screen: restricted)
+        #expect(blocked.0 == .changed && blocked.1.isEmpty)
+        let replaced = try run(screen: connection, ticks: 11)
+        #expect(replaced.0 == .changed && replaced.1.isEmpty)
+        let draft = try run(screen: "■ Stream disconnected before completion\n› half a message\n")
+        #expect(draft.0 == .draft && draft.1.isEmpty)
+        let changed = try run(screen: connection, afterTyping: restricted)
+        #expect(changed.0 == .changed && changed.1.contains("-l -- please resume") && !changed.1.contains("Enter"))
+        let missingMatch = try run(screen: connection, matchText: "Different connection failure")
+        #expect(missingMatch.0 == .changed && missingMatch.1.isEmpty)
+        let confirmedMatch = try run(screen: connection, matchText: "connection reset by peer")
+        #expect(confirmedMatch.0 == .sent)
+        let userAuthorizedRestriction = try run(screen: restricted, scenario: .contentRestricted,
+                                                matchText: "This content can’t be shown")
+        #expect(userAuthorizedRestriction.0 == .sent)
     }
 
     @Test(.enabled(if: tmuxPath != nil)) func typesIntoAProgramButNeverAShell() throws {

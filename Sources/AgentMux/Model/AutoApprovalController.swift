@@ -13,21 +13,10 @@ final class AutoApprovalController {
         var message: String?
     }
 
-    /// The user's opt-in belongs to one process in one target generation.
-    /// The pane and tmux server identity are the dictionary key.
-    private struct OptIn: Codable, Equatable {
-        let destination: String
-        let containerID: String?
-        let containerStartedAt: String?
-        let socketPath: String
-        let kind: String
-        let agent: AgentApproval.Agent
-    }
-
     private static let preferencesKey = "autoApprovalOptIns"
-    @ObservationIgnored private var saved: [PaneRef: OptIn] = {
+    @ObservationIgnored private var saved: [PaneRef: LiveAgentIdentity] = {
         guard let data = UserDefaults.standard.data(forKey: preferencesKey) else { return [:] }
-        return (try? JSONDecoder().decode([PaneRef: OptIn].self, from: data)) ?? [:]
+        return (try? JSONDecoder().decode([PaneRef: LiveAgentIdentity].self, from: data)) ?? [:]
     }() {
         didSet {
             guard saved != oldValue, let data = try? JSONEncoder().encode(saved) else { return }
@@ -39,27 +28,9 @@ final class AutoApprovalController {
     @ObservationIgnored private var tasks: [PaneRef: Task<Void, Never>] = [:]
     var enabledRefs: Set<PaneRef> { Set(entries.keys) }
 
-    func canEnable(_ ref: PaneRef, model: AppModel) -> Bool {
-        guard let state = model.state(ref.targetID) else { return false }
-        return currentOptIn(for: ref, in: state) != nil
-    }
-
-    private func currentOptIn(for ref: PaneRef, in state: TargetState) -> OptIn? {
-        guard state.lastFailure == nil, state.snapshotDestination == state.host.sshDestination,
-              let snapshot = state.snapshot, snapshot.failure == nil, snapshot.processTableAvailable,
-              let server = snapshot.server, snapshot.hasRealSession(ref.paneID),
-              state.target.kind != .docker || snapshot.container != nil,
-              state.target.access.allowsAttach, state.ref(for: ref.paneID) == ref,
-              let d = state.detections[ref.paneID], d.kind.supportsApproval,
-              let pid = d.pid, pid > 0, let ticks = d.startTicks, ticks > 0 else { return nil }
-        return OptIn(destination: state.host.sshDestination, containerID: snapshot.container?.id,
-                     containerStartedAt: snapshot.container?.startedAt, socketPath: server.socketPath,
-                     kind: d.kind.rawValue, agent: .init(pid: pid, startTicks: ticks))
-    }
-
     func setEnabled(_ enabled: Bool, for ref: PaneRef, model: AppModel) {
         guard enabled else { forget(ref); return }
-        guard let state = model.state(ref.targetID), let optIn = currentOptIn(for: ref, in: state) else { return }
+        guard let state = model.state(ref.targetID), let optIn = state.liveAgent(for: ref) else { return }
         tasks.removeValue(forKey: ref)?.cancel()
         saved[ref] = optIn
         entries[ref] = Entry(countdown: ApprovalCountdown(agent: optIn.agent))
@@ -109,7 +80,7 @@ final class AutoApprovalController {
             return
         }
         for ref in Array(saved.keys) where ref.targetID == state.id {
-            guard let optIn = saved[ref], currentOptIn(for: ref, in: state) == optIn else {
+            guard let optIn = saved[ref], state.liveAgent(for: ref) == optIn else {
                 forget(ref)
                 continue
             }
@@ -119,7 +90,7 @@ final class AutoApprovalController {
                 continue
             }
             guard !entry.approving else { continue }
-            let request = snapshot.approvals[ref.paneID]
+            let request = snapshot.faults[ref.paneID]?.scenario == .contentRestricted ? nil : snapshot.approvals[ref.paneID]
             if entry.awaitingFirstProbe {
                 guard probedAgents[ref.paneID] == optIn.agent else { continue }
                 // Restoring the switch does not consent to an approval already on screen.
@@ -162,7 +133,8 @@ final class AutoApprovalController {
             return
         }
         guard let state = model.state(ref.targetID), let optIn = saved[ref],
-              currentOptIn(for: ref, in: state) == optIn, optIn.agent == entry.countdown.agent,
+              state.liveAgent(for: ref) == optIn, optIn.agent == entry.countdown.agent,
+              state.snapshot?.faults[ref.paneID]?.scenario != .contentRestricted,
               let request = entry.countdown.takeDue(now: Date()) else {
             pause(ref.targetID)
             return

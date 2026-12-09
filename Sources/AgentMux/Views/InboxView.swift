@@ -194,6 +194,7 @@ extension InboxItem.Kind {
         case .usageLimit: "Usage limit"
         case .error: "Stopped on an error"
         case .autoContinued: "Auto-continued"
+        case .automationMatched: "Automation matched"
         case .gaveUp: "Auto-continue stopped"
         }
     }
@@ -205,6 +206,7 @@ extension InboxItem.Kind {
         case .usageLimit: "hourglass.circle.fill"
         case .error: "exclamationmark.triangle.fill"
         case .autoContinued: "arrow.clockwise.circle.fill"
+        case .automationMatched: "bolt.circle.fill"
         case .gaveUp: "xmark.octagon.fill"
         }
     }
@@ -215,7 +217,7 @@ extension InboxItem.Kind {
         case .needsInput: Theme.warning
         case .usageLimit: Color(nsColor: .systemPurple)
         case .error, .gaveUp: Theme.danger
-        case .autoContinued: Color(nsColor: .systemBlue)
+        case .autoContinued, .automationMatched: Color(nsColor: .systemBlue)
         }
     }
 }

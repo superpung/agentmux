@@ -13,32 +13,39 @@ The [README](../README.md) lists what AgentMux does; this page covers how some o
 - **Closing.** A tile's × (or ⌘-clicking its row again) takes it out; its mirror stays warm like any recently viewed agent.
 - Each tile sizes its agent's tmux window to the tile, as the single view does with the full area. If you also have that window attached elsewhere, you see it at the tile's size while the tile is open.
 
-## Auto mode for an agent
+## Automation for an agent
 
-Select an agent and click **Auto** in its bottom status bar. Auto mode is off by default
-and applies only to that agent process. A small orange bolt marks enabled
-agents in the sidebar, including while you are looking at another agent.
+Select a Codex or Claude Code agent and click **Automation** in its bottom
+status bar. **Enabled Automations** lists what can run, with **Edit** and
+**Delete** on each row. Under **New automation**, choose an action first.
+Message and notification actions capture the current terminal and suggest a
+line from it; copy the preview or enter another exact phrase in **Match text**,
+then enable the automation.
+Background checks return match verdicts only. A rule observes the next
+appearance of the text, and is saved for the same running agent and tmux pane
+across app restarts.
 
-For a recognized active Yes/No approval, the bottom bar shows **Yes in 5s**
-and **Cancel**. Cancel skips that request; the same request is not scheduled
-again. Turning Auto off stops future approvals. Typing into the terminal also
-cancels its current countdown. After an app restart, Auto resumes for the same
-process in the same tmux pane. An approval visible on the first check needs
-manual handling. Account switching and process replacement turn Auto off.
-**Manual approval** means the current request needs you.
+- **Send a message.** Set up the message at any time. It runs when the matching
+  text appears with a verified connection or service error. AgentMux checks the
+  text, process, error and prompt again before sending and waits while someone is
+  typing. The countdown offers **Send Now** and **Cancel**.
+  **Pause on quick repeats** is on by default for each message rule. If the app
+  sees the same condition return within one minute of a send, it pauses that rule
+  and records the reason in the inbox. Use **Resume** on the rule to allow its
+  next matching stop. Edit the rule to turn the protection off.
+- **Notify me.** Add the stop to the inbox and show a desktop banner when
+  notifications are enabled, including for a visible agent. Content
+  restrictions, usage limits and other errors offer this action.
+- **Auto-approve.** Enable it for recognized approval dialogs. A
+  recognized one-time **Yes** shows **Yes in 5s** and **Cancel**. Cancel or
+  typing skips that request. AgentMux uses the existing live-process and dialog
+  checks and asks you to review a prompt already visible when it restarts.
+  Approval detection requires Python 3 in the container.
 
-Auto chooses only the one-time **Yes** / **Yes, proceed** option. It leaves
-questions, free-text input, unrecognized dialogs and options that remember
-permissions for manual handling. The action can run commands or edit files,
-as if you chose Yes yourself. Before sending keys it checks that the agent,
-tmux server and visible request are still the same and that nobody recently
-typed in another attached terminal. Unsupported or changed requests get no
-confirmation. The countdown starts when the existing poll detects the prompt;
-it does not increase the global polling frequency.
-
-The container needs Python 3 for this optional feature. Only process identity
-and a request fingerprint leave the container; the background check returns no
-terminal text. Auto mode is independent of Settings' error auto-continue.
+**Settings ▸ Automation** holds the default recovery rule and its own
+**Pause on quick repeats** toggle.
+An agent's rule for a condition takes precedence, including when paused.
+Previously saved auto-continue preferences and approval switches carry over.
 
 ## Antigravity metadata
 
@@ -102,7 +109,7 @@ The launcher lives on the shell's PATH ahead of the vendor CLI, which can
 continue updating through its normal installer. Name-based, remote, and
 explicitly configured resumes keep their native Codex behavior.
 
-## Notifications and auto-continue
+## Notifications and recovery
 
 The toolbar bell (⌥⌘N) opens the inbox:
 
@@ -112,8 +119,8 @@ The toolbar bell (⌥⌘N) opens the inbox:
 | Needs you | The agent waits for input or an approval. |
 | Usage limit | The turn stopped on a usage limit; shows which one and when it resets. |
 | Stopped on an error | The turn stopped on an API error after the agent's own retries. |
-| Auto-continued | AgentMux sent `continue` (see below). |
-| Auto-continue stopped | Tries ran out, or a try was skipped (an unsent draft) or failed. |
+| Auto-continued | An automation sent the configured recovery message. |
+| Auto-continue stopped | A rule was paused after a quick repeat, reached the send limit, or skipped or failed a send. |
 
 Items are kept across launches, newest first by day, with unread dots, an All / Unread filter, mark read or unread, delete (hover, swipe or right-click), Mark All as Read, Clear Read and Clear All. The Dock icon shows the unread count. A desktop banner appears unless that agent is on screen, in a window that is not minimized, hidden or covered; clicking a banner or a row opens the agent. Banners can be turned off in Settings; the inbox always records. A banner for an agent that needs you (or stopped on an error or a limit) and one for a finished turn play different sounds, each chosen from the Mac's alert sounds in Settings, or none.
 
@@ -121,9 +128,11 @@ Items are kept across launches, newest first by day, with unread dots, an All / 
 
 **How a stopped turn is recognized.** For Claude Code, the last real record of the session log is an API error: its error code and quota fields (`rate_limit` with a rejected quota is a usage limit; `server_error`, `unknown` and transient 429s are errors). For Codex, which writes no errors to its rollout, the last error line on its screen comes after its last output line; a usage-limit message is a usage limit and Esc's "Conversation interrupted" is not an error. Both are reduced to a verdict inside the container; the message text never leaves it.
 
-**Auto-continue** (Settings ▸ General, off by default) types `continue` (configurable) into an agent stopped by a connection or server error, which is what Claude Code's own error docs advise after a dropped response. Usage limits, auth and billing errors, and rejected requests are left alone.
+The default recovery rule under **Settings ▸ Automation** is off by default.
+When enabled, it uses the configured message on verified connection and
+service errors without a matching agent rule.
 
-- **When.** 10 s after the error, then 1 min, then 5 min, up to 3 tries in a row (configurable); a turn that finishes normally resets the count. Agents already stopped when AgentMux starts, or when the setting is turned on, are included.
+- **When.** The first send waits 10 seconds, the second waits 1 minute, and the third waits 5 minutes. All message rules for a running agent share a fixed limit of 3 sends in any 15 minutes. The limit also applies to **Send Now** and survives app restarts. The default rule includes agents already stopped when AgentMux starts, or when the setting is turned on.
 - **Visible.** While a try waits, the sidebar row and the tile header show a ring that fills up until it is sent, and the status bar adds **Send Now** and **Cancel** (also in the row's right-click menu). Cancel stops tries until that error clears.
 - **Safe.** Right before typing, inside the container: the agent must still be stopped on the same error and still in front (never a shell); nobody may have typed into its window in the last 30 s (an attached terminal, or this app); and its input line must be empty, ignoring the agent's dimmed placeholder or suggestion. Otherwise it waits, or skips and says so in the inbox.
 - It runs only while AgentMux is open.

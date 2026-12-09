@@ -295,14 +295,7 @@ private struct StatusBar: View {
             HStack(spacing: 10) {
                 metadata(ref)
                 Spacer(minLength: 8)
-                AutoApprovalStatus(ref: ref).layoutPriority(1)
-                if let pending = model.pendingNudges[ref] {
-                    ScheduledActionControls(start: pending.start, fireAt: pending.fireAt,
-                                            sendNow: { model.sendNudgeNow(ref) },
-                                            cancel: { model.cancelNudge(ref) })
-                    .layoutPriority(1)
-                    .transition(.opacity)
-                }
+                AgentAutomationStatus(ref: ref).layoutPriority(1)
                 if let problem = content?.problem {
                     HStack(spacing: 10) {
                         Circle().fill(problem.color).frame(width: 7, height: 7)
@@ -377,6 +370,8 @@ private struct StatusBar: View {
             problem = Problem(color: .orange, text: "stale")
         } else if let terminal = model.terminal(for: ref), terminal.isTrouble {
             problem = Problem(color: .orange, text: terminal.phaseText)
+        } else if state.faults[ref.paneID]?.scenario == .contentRestricted {
+            problem = Problem(color: .orange, text: "Content restricted")
         } else {
             problem = nil
         }

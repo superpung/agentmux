@@ -44,7 +44,7 @@ What makes it different:
 - 🧭 **Status at a glance.** Working, needs you, done, retrying, or stopped on a usage limit or an error, and how long each has been working.
 - 🎛️ **Usage.** Context %, 5-hour and 7-day limits with reset times, and the model and effort, per agent and per account.
 - 📊 **Dashboard and menu bar.** Every account's limits, the agents that need you, and live CPU and memory per container.
-- 🔔 **Notifications.** An inbox with a banner only when you are not looking, and optional auto-continue after a connection or server error.
+- 🔔 **Notifications and automation.** An inbox for agent stops and per-agent rules for notifications, recovery messages and one-time approvals.
 - 🚀 **Launch, resume and switch.** Start or resume an agent in any directory (⌘N), or move it to another account mid-conversation.
 - 📁 **Files.** Browse and preview the remote working directory: code, Markdown, notebooks, PDF, Office documents and more.
 - 🔬 **Resources.** Per-agent CPU, memory and git status; host load, disk and GPU, plus [long-job progress](docs/usage.md#job-progress).
@@ -52,7 +52,7 @@ What makes it different:
 - ⌨️ **Keyboard first.** ⌘K jumps to any agent, ⇧⌘P runs any command, and Settings ▸ Shortcuts lists every key.
 - 🆕 **Update notifications.** A new release is announced in a notification; nothing installs itself.
 
-How tiles, notifications, auto-continue and file previews work in detail: [docs/usage.md](docs/usage.md).
+See the usage guide for tiles, notifications, automation and file previews. [Usage guide](docs/usage.md)
 
 ## How it compares
 
@@ -116,7 +116,7 @@ Each refresh makes one read-only SSH connection that inventories processes and t
 ## Privacy & security
 
 - **Read-only auto-refresh.** Polling only inventories processes and tmux. It never changes your servers, containers, tmux, or agents.
-- **You control automatic input.** Writes follow your actions: terminal input, prompts, agent/session management and files. Two optional features can send input after explicit opt-in: auto-continue sends its message after a retryable error; per-agent **Auto** chooses one-time Yes for recognized command/edit approvals after a cancellable five-second countdown. Auto starts off and remembers your choice when the same agent process is still running after an app restart. See [usage](docs/usage.md#auto-mode-for-an-agent).
+- **You control automatic input.** Optional **Automation** rules can send a configured message after a verified transient fault or choose one-time Yes on a recognized approval after a cancellable countdown. Per-agent rules remember your choice for the same running process after an app restart. [Automation usage](docs/usage.md#automation-for-an-agent)
 - **No conversation content.** Only structural log fields (event type, error code, token counts, timestamps) are read, never message text. Screen checks (working or idle, an error line, an empty input line) run inside the container and return only a verdict.
 - **No secrets.** Tokens and credentials are never read. Account de-duplication uses only non-secret account id fields.
 - **One outside request.** About once a day the app reads this repository's public release feed on github.com to learn of a new version (Settings ▸ General ▸ Check for updates turns it off). Nothing about you or your agents is sent.

@@ -24,7 +24,7 @@ struct ScheduledActionControls: View {
     var body: some View {
         HStack(spacing: 8) {
             NudgeRing(start: start, fireAt: fireAt, size: 12,
-                      helpText: countdownAction == nil ? "Continues automatically" : "Approves after the countdown")
+                      helpText: countdownAction == nil ? "Sends the configured message" : "Approves after the countdown")
             if let countdownAction {
                 TimelineView(.periodic(from: start, by: 1)) { context in
                     Text("\(countdownAction) in \(max(0, Int(ceil(fireAt.timeIntervalSince(context.date)))))s")

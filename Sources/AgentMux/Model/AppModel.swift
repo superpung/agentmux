@@ -26,6 +26,8 @@ final class TargetState: Identifiable {
     /// Why an agent that is not working stopped short, per pane.
     var faults: [String: AgentFault] = [:]
     var faultTracker = FaultTracker()
+    /// Latest successful literal match checks for the rules on each live pane.
+    var terminalRuleStates: [PaneRef: [String: Bool]] = [:]
     var lastSuccess: Date?
     var lastFailure: RemoteFailure?
     var lastAttempt: Date?
@@ -62,6 +64,7 @@ final class TargetState: Identifiable {
 @Observable
 final class AppModel {
     let autoMode = AutoApprovalController()
+    let automations = AgentAutomations()
     private(set) var targets: [TargetState] = []
     /// Non-nil only when saving settings failed.
     private(set) var configError: String?
@@ -565,6 +568,7 @@ final class AppModel {
         for id in Array(targetStates.keys) where !desiredIDs.contains(id) {
             pollers.removeValue(forKey: id)?.cancel()
             autoMode.forgetTarget(id)
+            stopNudges(on: id)
             for ref in Array(terminals.keys) where ref.targetID == id { closeTerminal(ref) }
             if selection?.targetID == id { selection = nil }
             releasedOrphans.remove(id)
@@ -574,7 +578,10 @@ final class AppModel {
         for (host, target) in desired {
             if let existing = targetStates[target.id] {
                 // Keep the live state, but pick up an edited host name / ssh.
-                if existing.host.sshDestination != host.sshDestination { autoMode.forgetTarget(target.id) }
+                if existing.host.sshDestination != host.sshDestination {
+                    autoMode.forgetTarget(target.id)
+                    stopNudges(on: target.id)
+                }
                 if existing.host != host { existing.host = host }
             } else {
                 let state = TargetState(host: host, target: target)
@@ -651,6 +658,7 @@ final class AppModel {
 
     func stopPolling() {
         autoMode.stopAll()
+        for ref in Array(nudgeTasks.keys) { stopNudge(ref) }
         isPolling = false
         pollers.values.forEach { $0.cancel() }
         pollers.removeAll()
@@ -982,12 +990,18 @@ final class AppModel {
             }
         }
         let host = state.host
-        let result = await TargetProbe.run(host: host, target: state.target, approvalAgents: approvalAgents)
+        let rules = terminalWatches(in: state)
+        let result = await TargetProbe.run(host: host, target: state.target, approvalAgents: approvalAgents,
+                                           terminalRules: rules.map(\.watch))
         state.isRefreshing = false
         guard !Task.isCancelled, state.host.sshDestination == host.sshDestination else { return }
         switch result {
         case .success(var snapshot):
             let previousServer = state.snapshot?.server
+            if previousServer != snapshot.server {
+                state.faultTracker = FaultTracker()
+                stopNudges(on: state.id)
+            }
             snapshot.retainProgressIdentity(from: state.snapshot)
             for job in snapshot.progress.values {
                 guard let reported = job.reportedPane, let actual = job.pane, reported != actual else { continue }
@@ -997,12 +1011,15 @@ final class AppModel {
             }
             state.snapshot = snapshot
             state.snapshotDestination = host.sshDestination
+            state.lastSuccess = Date()
+            state.lastFailure = nil
             if terminals.keys.contains(where: { $0.targetID == state.id }),
                codexAccountsByTarget[state.id] == nil || linkGroupsByTarget[state.id] == nil,
                Date().timeIntervalSince(accountLinksAttempted[state.id] ?? .distantPast) >= 15 {
                 refreshLinks(state.id)
             }
             state.detections = AgentDetector.detect(snapshot)
+            let textEvents = observeTerminalRules(rules, in: state, results: snapshot.terminalRuleMatches)
             let newActivities = Self.resolveActivities(snapshot: snapshot, detections: state.detections)
             noteActivitySince(state, old: state.activities, new: newActivities)
             // A fault only describes an agent that is not busy: a working or
@@ -1011,7 +1028,8 @@ final class AppModel {
                 let activity = newActivities[pane] ?? .unknown
                 return activity != .working && !activity.needsAttention
             }
-            noteActivityTransitions(state, old: state.activities, new: newActivities, faults: newFaults)
+            noteActivityTransitions(state, old: state.activities, new: newActivities, faults: newFaults,
+                                    textEvents: textEvents)
             state.activities = newActivities
             state.faults = newFaults
             // Let the mirror forward mouse reports only while a live agent holds
@@ -1020,8 +1038,6 @@ final class AppModel {
             for (ref, terminal) in terminals where ref.targetID == state.id {
                 terminal.setMouseForwardingAllowed(state.detections[ref.paneID]?.kind.isAgent ?? false)
             }
-            state.lastSuccess = Date()
-            state.lastFailure = nil
             state.interval = TargetState.baseInterval
             if previousServer != snapshot.server {
                 invalidateTerminals(of: state)
@@ -1047,7 +1063,9 @@ final class AppModel {
             }
         case let .failure(failure):
             state.lastFailure = failure
+            state.terminalRuleStates.removeAll()
             autoMode.pause(state.id)
+            stopNudges(on: state.id)
             let doubled = state.interval * 2
             state.interval = doubled > TargetState.maxInterval ? TargetState.maxInterval : doubled
         }
@@ -1128,28 +1146,40 @@ final class AppModel {
     /// refresh (no prior state to compare); faults already there are only
     /// noted, not reported.
     private func noteActivityTransitions(_ state: TargetState, old: [String: AgentActivity],
-                                         new: [String: AgentActivity], faults: [String: AgentFault]) {
+                                         new: [String: AgentActivity], faults: [String: AgentFault],
+                                         textEvents: TerminalRuleEvents) {
         let first = old.isEmpty
         let started = state.faultTracker.update(faults, now: Date(), report: !first)
-        defer { reconcileNudges(state, faults: faults) }
+        reconcilePendingNudges(state, faults: faults)
+        defer { scheduleDefaultNudges(state, faults: faults) }
         guard !first else { return }
         for (paneID, now) in new {
             guard let before = old[paneID], before != now else { continue }
             if before == .working, now == .idle, faults[paneID] == nil {
-                continueTries.reset("\(state.id)/\(paneID)")
                 post(.finished, state, paneID)
             } else if !before.needsAttention, now.needsAttention {
                 post(.needsInput, state, paneID)
             }
         }
         for (paneID, fault) in started {
+            let notify = state.ref(for: paneID).flatMap { legacyRule(for: $0, scenario: fault.scenario) }
+                .map { $0.enabled && $0.action == .notify } ?? false
+            let matched = textEvents.notices[paneID].map(Self.ruleNotice)
             switch fault.kind {
             case .usageLimit:
-                post(.usageLimit, state, paneID, detail: usageDetail(fault))
+                post(.usageLimit, state, paneID, detail: [usageDetail(fault), matched].compactMap { $0 }.joined(separator: " · "),
+                     forceBanner: notify || matched != nil)
             case .error:
                 let retry = scheduleNudge(state, paneID: paneID, fault: fault)
-                post(.error, state, paneID, detail: [fault.summary, retry].compactMap { $0 }.joined(separator: " · "))
+                post(.error, state, paneID, detail: [fault.summary, matched, retry].compactMap { $0 }.joined(separator: " · "),
+                     forceBanner: notify || matched != nil)
             }
+        }
+        for (paneID, texts) in textEvents.notices where started[paneID] == nil {
+            post(.automationMatched, state, paneID, detail: Self.ruleNotice(texts), forceBanner: true)
+        }
+        for (paneID, ruleIDs) in textEvents.sends where started[paneID] == nil {
+            _ = scheduleRuleNudge(state, paneID: paneID, ruleIDs: ruleIDs, fault: faults[paneID])
         }
     }
 
@@ -1165,14 +1195,15 @@ final class AppModel {
     /// Adds an inbox item for `paneID`; it arrives already read, and without
     /// a banner, when the agent is on screen. An auto-continue is a log entry
     /// next to its error, so it arrives read too.
-    private func post(_ kind: InboxItem.Kind, _ state: TargetState, _ paneID: String, detail: String? = nil, banner: Bool = true) {
+    private func post(_ kind: InboxItem.Kind, _ state: TargetState, _ paneID: String, detail: String? = nil,
+                      banner: Bool = true, forceBanner: Bool = false) {
         guard let ref = state.ref(for: paneID) else { return }
         let viewed = isOnScreen(ref)
         let name = agentEntry(ref).map { customName($0.identityKey) ?? $0.title } ?? agentTitle(state, paneID: paneID)
         let item = InboxItem(kind: kind, ref: ref, agent: name, place: state.device.name, detail: detail,
-                             isRead: viewed || kind == .autoContinued)
+                             isRead: (viewed && !forceBanner) || kind == .autoContinued)
         inbox.add(item)
-        if banner, !viewed, notificationsEnabled { notifier.notify(item) }
+        if banner, (!viewed || forceBanner), notificationsEnabled { notifier.notify(item) }
     }
 
     // MARK: Updates
@@ -1276,18 +1307,114 @@ final class AppModel {
         notifier.withdraw(ids)
     }
 
-    // MARK: Auto-continue
+    // MARK: Automations
 
-    /// Whether an agent stopped by a retryable error is asked to continue
-    /// (Settings; off by default), with what, and how many times in a row.
+    func recoveryRules(for ref: PaneRef) -> [AgentAutomationRule] {
+        guard let agent = state(ref.targetID)?.liveAgent(for: ref) else { return [] }
+        return automations.rules(for: ref, agent: agent)
+    }
+
+    private func legacyRule(for ref: PaneRef, scenario: AgentFault.Scenario) -> AgentAutomationRule? {
+        recoveryRules(for: ref).first { $0.matchText == nil && $0.scenario == scenario }
+    }
+
+    func captureAutomationPreview(for ref: PaneRef, agent: LiveAgentIdentity) async -> TerminalRuleProbe.Preview? {
+        guard let state = state(ref.targetID), state.liveAgent(for: ref) == agent else { return nil }
+        let result = await TerminalRuleProbe.capture(host: state.host, target: state.target, pane: ref.paneID,
+                                                     agent: agent.agent, serverPID: ref.serverPID,
+                                                     serverStart: ref.serverStart, containerID: agent.containerID)
+        guard !Task.isCancelled, targetStates[state.id] === state, state.liveAgent(for: ref) == agent else { return nil }
+        return try? result.get()
+    }
+
+    func saveRecoveryRule(_ rule: AgentAutomationRule, replacing previousID: String?,
+                          for ref: PaneRef, agent: LiveAgentIdentity) {
+        guard rule.isValid, let state = state(ref.targetID), state.liveAgent(for: ref) == agent else { return }
+        automations.store(rule, replacing: previousID, for: ref, agent: agent)
+        if let previousID { state.terminalRuleStates[ref]?[previousID] = nil }
+        state.terminalRuleStates[ref]?[rule.id] = nil
+        if state.faults[ref.paneID] != nil { cancelNudge(ref) }
+        state.refreshRequested = true
+    }
+
+    func removeRecoveryRule(_ id: String, for ref: PaneRef, agent: LiveAgentIdentity) {
+        guard let state = state(ref.targetID), state.liveAgent(for: ref) == agent else { return }
+        automations.remove(id, for: ref, agent: agent)
+        state.terminalRuleStates[ref]?[id] = nil
+        if state.faults[ref.paneID] != nil { cancelNudge(ref) }
+    }
+
+    func resumeAutomaticSending(_ ruleID: String, for ref: PaneRef, agent: LiveAgentIdentity) {
+        guard let state = state(ref.targetID), state.liveAgent(for: ref) == agent else { return }
+        automations.resume(ruleID, for: ref, agent: agent)
+        // A manual resume applies from the next occurrence of this rule.
+        if let fault = state.faults[ref.paneID], nudgePlan(state, ref: ref, fault: fault)?.ruleID == ruleID {
+            state.faultTracker.abandon(ref.paneID)
+        }
+    }
+
+    private struct BoundTerminalWatch {
+        let ref: PaneRef
+        let agent: LiveAgentIdentity
+        let rule: AgentAutomationRule
+        let watch: TerminalRuleProbe.Watch
+    }
+
+    private struct TerminalRuleEvents {
+        var notices: [String: [String]] = [:]
+        var sends: [String: Set<String>] = [:]
+    }
+
+    private func terminalWatches(in state: TargetState) -> [BoundTerminalWatch] {
+        var watches: [BoundTerminalWatch] = []
+        for pane in state.detections.keys {
+            guard let ref = state.ref(for: pane), let agent = state.liveAgent(for: ref) else { continue }
+            for rule in automations.rules(for: ref, agent: agent) where rule.enabled && rule.isValid {
+                guard let text = rule.matchText else { continue }
+                let watch = TerminalRuleProbe.Watch(token: watches.count, pane: pane, text: text)
+                watches.append(BoundTerminalWatch(ref: ref, agent: agent, rule: rule, watch: watch))
+            }
+        }
+        return watches
+    }
+
+    private func observeTerminalRules(_ watches: [BoundTerminalWatch], in state: TargetState,
+                                      results: [Int: Bool]) -> TerminalRuleEvents {
+        var next: [PaneRef: [String: Bool]] = [:]
+        var events = TerminalRuleEvents()
+        for observation in watches {
+            let ref = observation.ref
+            let rule = observation.rule
+            guard state.liveAgent(for: ref) == observation.agent,
+                  automations.rules(for: ref, agent: observation.agent).contains(rule),
+                  let matched = results[observation.watch.token] else { continue }
+            // Seed the first observation silently. Later appearances notify
+            // once, after a previously verified absence.
+            if matched, state.terminalRuleStates[ref]?[rule.id] == false {
+                switch rule.action {
+                case .notify: events.notices[ref.paneID, default: []].append(observation.watch.text)
+                case .sendMessage: events.sends[ref.paneID, default: []].insert(rule.id)
+                }
+            }
+            next[ref, default: [:]][rule.id] = matched
+        }
+        state.terminalRuleStates = next
+        return events
+    }
+
+    private static func ruleNotice(_ texts: [String]) -> String {
+        let labels = texts.map { "“\($0.prefix(120))”" }.joined(separator: ", ")
+        return "Matched \(labels)"
+    }
+
+    /// The default rule applies to verified errors without a matching rule.
     var autoContinueEnabled: Bool { UserDefaults.standard.bool(forKey: "autoContinueEnabled") }
     var autoContinueMessage: String {
         let text = UserDefaults.standard.string(forKey: "autoContinueMessage")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return text.isEmpty ? "continue" : text
     }
-    var autoContinueAttempts: Int {
-        let value = UserDefaults.standard.object(forKey: "autoContinueAttempts") as? Int ?? 3
-        return min(10, max(1, value))
+    var defaultPauseOnRapidRepeat: Bool {
+        UserDefaults.standard.object(forKey: AgentAutomations.defaultPausePreference) as? Bool ?? true
     }
 
     /// Wait before each try. The agent has already retried on its own, so
@@ -1297,130 +1424,255 @@ final class AppModel {
     /// No try while someone typed into the agent within this long.
     static let nudgeQuietSeconds = 30
 
+    fileprivate struct NudgePlan: Equatable {
+        var agent: LiveAgentIdentity
+        var message: String
+        var ruleID: String
+        var pauseOnRapidRepeat: Bool
+        var matchText: String?
+
+        var isDefault: Bool { ruleID == AgentAutomations.defaultRuleID }
+    }
+
     /// A try waiting to be sent, shown as a filling ring with Send Now / Cancel.
     struct PendingNudge: Equatable {
+        fileprivate let id = UUID()
         var start: Date
         var fireAt: Date
         var attempt: Int
-        var fault: AgentFault
+        var fault: AgentFault?
+        fileprivate var plan: NudgePlan
     }
 
     private(set) var pendingNudges: [PaneRef: PendingNudge] = [:]
-    /// Tries in a row per "<target>/<pane>": reset by a turn that finishes
-    /// without a fault, or by progress since the last try.
-    @ObservationIgnored private var continueTries = ContinueTries()
     /// A scheduled or in-flight try per agent; at most one at a time.
-    @ObservationIgnored private var nudgeTasks: [PaneRef: Task<Void, Never>] = [:]
+    @ObservationIgnored private var nudgeTasks: [PaneRef: (id: UUID, task: Task<Void, Never>)] = [:]
 
-    /// After a refresh: drops tries for agents no longer stopped (they went
-    /// back to work, or the user continued them), and schedules one for every
-    /// agent stopped on an error that has none and was not handled yet during
-    /// this fault (stopped before the app started or before auto-continue was
-    /// turned on). A fault that starts while running was already scheduled as
-    /// it was reported.
-    private func reconcileNudges(_ state: TargetState, faults: [String: AgentFault]) {
-        for ref in pendingNudges.keys where ref.targetID == state.id && faults[ref.paneID] == nil {
+    private func textRulePlan(_ state: TargetState, ref: PaneRef, matching ruleIDs: Set<String>) -> NudgePlan? {
+        guard let agent = state.liveAgent(for: ref) else { return nil }
+        let observed = state.terminalRuleStates[ref] ?? [:]
+        let rules = automations.rules(for: ref, agent: agent).filter {
+            $0.matchText != nil && $0.enabled && $0.isValid && ruleIDs.contains($0.id) && observed[$0.id] == true
+        }
+        guard !rules.contains(where: { $0.action == .notify }), let rule = rules.last,
+              let message = rule.messageToSend(after: nil) else { return nil }
+        return NudgePlan(agent: agent, message: message, ruleID: rule.id,
+                         pauseOnRapidRepeat: rule.pauseOnRapidRepeat, matchText: rule.matchText)
+    }
+
+    private func nudgePlan(_ state: TargetState, ref: PaneRef, fault: AgentFault) -> NudgePlan? {
+        guard let agent = state.liveAgent(for: ref) else { return nil }
+        let textRules = automations.rules(for: ref, agent: agent).filter { $0.matchText != nil && $0.enabled && $0.isValid }
+        let observed = state.terminalRuleStates[ref] ?? [:]
+        // Wait for fresh observations before deciding that the default applies.
+        guard textRules.allSatisfy({ observed[$0.id] != nil }) else { return nil }
+        let matched = textRules.filter { observed[$0.id] == true }
+        if matched.contains(where: { $0.action == .notify }) { return nil }
+        if let plan = textRulePlan(state, ref: ref, matching: Set(matched.map(\.id))) { return plan }
+        guard fault.isRetryable, fault.scenario.allowsMessage else { return nil }
+        if let rule = legacyRule(for: ref, scenario: fault.scenario) {
+            guard let message = rule.messageToSend(after: fault) else { return nil }
+            return NudgePlan(agent: agent, message: message, ruleID: rule.id,
+                             pauseOnRapidRepeat: rule.pauseOnRapidRepeat, matchText: rule.matchText)
+        }
+        guard autoContinueEnabled, let message = AgentNudge.validatedMessage(autoContinueMessage) else { return nil }
+        return NudgePlan(agent: agent, message: message, ruleID: AgentAutomations.defaultRuleID,
+                         pauseOnRapidRepeat: defaultPauseOnRapidRepeat, matchText: nil)
+    }
+
+    /// Cancel old countdowns before considering new stops in this snapshot.
+    private func reconcilePendingNudges(_ state: TargetState, faults: [String: AgentFault]) {
+        for (ref, pending) in pendingNudges where ref.targetID == state.id {
+            let conditionStillMatches: Bool
+            if let fault = pending.fault, let current = faults[ref.paneID], current.isSameOccurrence(as: fault) {
+                conditionStillMatches = nudgePlan(state, ref: ref, fault: current) == pending.plan
+            } else if pending.fault == nil, state.terminalRuleStates[ref]?[pending.plan.ruleID] == true {
+                conditionStillMatches = textRulePlan(state, ref: ref, matching: Set([pending.plan.ruleID])) == pending.plan
+            } else {
+                conditionStillMatches = false
+            }
+            if conditionStillMatches,
+               !pending.plan.pauseOnRapidRepeat ||
+                !automations.retryState(for: ref, agent: pending.plan.agent).isPaused(pending.plan.ruleID) { continue }
             stopNudge(ref)
         }
-        guard autoContinueEnabled else { return }
-        for (paneID, fault) in faults where fault.kind == .error && !state.faultTracker.isHandled(paneID) {
-            if let ref = state.ref(for: paneID), nudgeTasks[ref] == nil {
-                _ = scheduleNudge(state, paneID: paneID, fault: fault)
-            }
+    }
+
+    private func scheduleDefaultNudges(_ state: TargetState, faults: [String: AgentFault]) {
+        // Only the legacy default applies to faults already on screen. A
+        // newly added per-agent rule starts with the next matching occurrence.
+        for (paneID, fault) in faults where !state.faultTracker.isHandled(paneID) {
+            guard let ref = state.ref(for: paneID), nudgeTasks[ref] == nil,
+                  let plan = nudgePlan(state, ref: ref, fault: fault), plan.isDefault else { continue }
+            _ = scheduleNudge(state, paneID: paneID, fault: fault, newStop: false)
         }
     }
 
     /// Schedules the next try for an agent stopped by `fault`, when allowed.
     /// Returns what the error notification should say about it ("continuing
-    /// in 10 s"), or nil when nothing is scheduled. Past the last try it
-    /// posts a give-up notice once.
-    private func scheduleNudge(_ state: TargetState, paneID: String, fault: AgentFault) -> String? {
-        guard autoContinueEnabled, fault.isRetryable, state.target.access.allowsAttach else { return nil }
-        let key = "\(state.id)/\(paneID)"
-        let attempt = continueTries.next(key, for: fault)
-        let limit = autoContinueAttempts
-        guard attempt <= limit else {
-            if attempt == limit + 1 {
-                continueTries.record(key, count: attempt, for: fault)
-                post(.gaveUp, state, paneID, detail: "Stopped after \(limit) \(limit == 1 ? "try" : "tries")")
-            }
-            state.faultTracker.abandon(paneID)
+    /// in 10 s"), or nil when nothing is scheduled.
+    private func scheduleNudge(_ state: TargetState, paneID: String, fault: AgentFault,
+                               newStop: Bool = true) -> String? {
+        guard let ref = state.ref(for: paneID), let plan = nudgePlan(state, ref: ref, fault: fault) else { return nil }
+        return scheduleNudge(state, paneID: paneID, ref: ref, fault: fault, plan: plan, newOccurrence: newStop)
+    }
+
+    private func scheduleRuleNudge(_ state: TargetState, paneID: String, ruleIDs: Set<String>,
+                                   fault: AgentFault?) -> String? {
+        guard let ref = state.ref(for: paneID),
+              let plan = textRulePlan(state, ref: ref, matching: ruleIDs) else { return nil }
+        return scheduleNudge(state, paneID: paneID, ref: ref, fault: fault, plan: plan, newOccurrence: true)
+    }
+
+    private func scheduleNudge(_ state: TargetState, paneID: String, ref: PaneRef, fault: AgentFault?,
+                               plan: NudgePlan, newOccurrence: Bool) -> String? {
+        // An in-flight send has no verdict yet. Its completion can check a
+        // newer condition observed while waiting for the result.
+        guard nudgeTasks[ref] == nil || pendingNudges[ref] != nil else { return nil }
+        let now = Date()
+        var retry = automations.retryState(for: ref, agent: plan.agent)
+        if newOccurrence,
+           retry.pauseIfRepeated(plan.ruleID, enabled: plan.pauseOnRapidRepeat, at: now) {
+            automations.storeRetryState(retry, for: ref, agent: plan.agent)
+            if pendingNudges[ref]?.plan == plan { stopNudge(ref) }
+            post(.gaveUp, state, paneID, detail: "\(AgentAutomations.rapidRepeatDetail) Resume the rule in Automation.")
+            return nil
+        }
+        guard !plan.pauseOnRapidRepeat || !retry.isPaused(plan.ruleID),
+              nudgeTasks[ref] == nil, fault == nil || !state.faultTracker.isHandled(paneID) else { return nil }
+        guard let attempt = retry.nextSendNumber(at: now) else {
+            reportSendLimit(state, paneID: paneID, abandonFault: fault != nil)
             return nil
         }
         let delay = Self.nudgeDelays[min(attempt, Self.nudgeDelays.count) - 1]
-        startNudge(state, paneID: paneID, fault: fault, attempt: attempt, after: delay)
-        return "continuing in \(Self.short(delay))"
+        startNudge(state, ref: ref, fault: fault, plan: plan, attempt: attempt, after: delay)
+        return "sending in \(Self.short(delay))"
     }
 
-    private func startNudge(_ state: TargetState, paneID: String, fault: AgentFault, attempt: Int, after delay: Duration) {
-        guard let ref = state.ref(for: paneID) else { return }
-        nudgeTasks[ref]?.cancel()
+    private func reportSendLimit(_ state: TargetState, paneID: String, abandonFault: Bool) {
+        if abandonFault { state.faultTracker.abandon(paneID) }
+        post(.gaveUp, state, paneID,
+             detail: "Automatic send limit reached (\(AutomationRetryState.sendLimit) per \(AutomationRetryState.sendWindowMinutes) minutes).")
+    }
+
+    private func startNudge(_ state: TargetState, ref: PaneRef, fault: AgentFault?, plan: NudgePlan,
+                            attempt: Int, after delay: Duration) {
+        stopNudge(ref)
         let now = Date()
-        pendingNudges[ref] = PendingNudge(start: now, fireAt: now.addingTimeInterval(TimeInterval(delay.components.seconds)),
-                                          attempt: attempt, fault: fault)
-        nudgeTasks[ref] = Task { [weak self] in
+        let pending = PendingNudge(start: now, fireAt: now.addingTimeInterval(TimeInterval(delay.components.seconds)),
+                                   attempt: attempt, fault: fault, plan: plan)
+        if delay > .zero { pendingNudges[ref] = pending }
+        nudgeTasks[ref] = (pending.id, Task { [weak self] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
-            await self?.nudge(state, paneID: paneID, fault: fault, attempt: attempt)
-        }
+            await self?.nudge(state, ref: ref, pending: pending)
+        })
     }
 
     /// Sends the waiting try for `ref` right away.
     func sendNudgeNow(_ ref: PaneRef) {
         guard let pending = pendingNudges[ref], let state = state(ref.targetID) else { return }
-        nudgeTasks[ref]?.cancel()
-        pendingNudges[ref] = nil
-        nudgeTasks[ref] = Task { [weak self] in
-            await self?.nudge(state, paneID: ref.paneID, fault: pending.fault, attempt: pending.attempt)
-        }
+        startNudge(state, ref: ref, fault: pending.fault, plan: pending.plan, attempt: pending.attempt, after: .zero)
     }
 
     /// Cancels the waiting try for `ref`; no more tries during this fault.
     func cancelNudge(_ ref: PaneRef) {
+        let hadFault = pendingNudges[ref]?.fault != nil
         stopNudge(ref)
-        state(ref.targetID)?.faultTracker.abandon(ref.paneID)
+        if hadFault { state(ref.targetID)?.faultTracker.abandon(ref.paneID) }
     }
 
     private func stopNudge(_ ref: PaneRef) {
-        nudgeTasks.removeValue(forKey: ref)?.cancel()
+        nudgeTasks.removeValue(forKey: ref)?.task.cancel()
         pendingNudges[ref] = nil
     }
 
+    private func stopNudges(on targetID: String) {
+        for ref in nudgeTasks.keys.filter({ $0.targetID == targetID }) { stopNudge(ref) }
+    }
+
     /// Types the message into the agent if it is still stopped on the same
-    /// fault, nobody is typing to it, and the setting is still on. Its task
+    /// fault or literal rule, nobody is typing to it, and the rule is still on. Its task
     /// stays registered until the send is done, so a refresh in the meantime
     /// does not schedule a second one.
-    private func nudge(_ state: TargetState, paneID: String, fault: AgentFault, attempt: Int) async {
-        guard let ref = state.ref(for: paneID) else { return }
+    private func nudge(_ state: TargetState, ref: PaneRef, pending: PendingNudge) async {
+        guard nudgeTasks[ref]?.id == pending.id else { return }
+        let paneID = ref.paneID
+        let fault = pending.fault
+        let plan = pending.plan
+        let attempt = pending.attempt
         pendingNudges[ref] = nil
-        guard autoContinueEnabled, targetStates[state.id] === state,
-              let current = state.faults[paneID], current.isSameOccurrence(as: fault) else {
+        guard targetStates[state.id] === state, let kind = AgentKind(rawValue: plan.agent.kind) else {
+            nudgeTasks[ref] = nil
+            return
+        }
+        let conditionStillMatches: Bool
+        if let fault, let current = state.faults[paneID], current.isSameOccurrence(as: fault) {
+            conditionStillMatches = nudgePlan(state, ref: ref, fault: current) == plan
+        } else if fault == nil, state.terminalRuleStates[ref]?[plan.ruleID] == true {
+            conditionStillMatches = textRulePlan(state, ref: ref, matching: Set([plan.ruleID])) == plan
+        } else {
+            conditionStillMatches = false
+        }
+        guard conditionStillMatches else {
             nudgeTasks[ref] = nil
             return
         }
         if let typed = terminals[ref]?.lastInputAt, Date().timeIntervalSince(typed) < Double(Self.nudgeQuietSeconds) {
-            startNudge(state, paneID: paneID, fault: fault, attempt: attempt, after: .seconds(Self.nudgeQuietSeconds))
+            startNudge(state, ref: ref, fault: fault, plan: plan, attempt: attempt, after: .seconds(Self.nudgeQuietSeconds))
             return
         }
-        let message = autoContinueMessage
-        let result = await AgentNudge.send(message, host: state.host, target: state.target, paneID: paneID,
-                                           quietSeconds: Self.nudgeQuietSeconds)
-        if result != .success(.busy) { nudgeTasks[ref] = nil }
+        var retry = automations.retryState(for: ref, agent: plan.agent)
+        guard !plan.pauseOnRapidRepeat || !retry.isPaused(plan.ruleID) else {
+            nudgeTasks[ref] = nil
+            return
+        }
+        guard let reservation = retry.reserve(ruleID: plan.ruleID, at: Date()) else {
+            nudgeTasks[ref] = nil
+            reportSendLimit(state, paneID: paneID, abandonFault: fault != nil)
+            return
+        }
+        automations.storeRetryState(retry, for: ref, agent: plan.agent)
+        let expected = AgentNudge.ExpectedStop(agent: plan.agent.agent, kind: kind, serverPID: ref.serverPID,
+                                               serverStart: ref.serverStart, containerID: plan.agent.containerID,
+                                               scenario: fault?.scenario, matchText: plan.matchText)
+        let result = await AgentNudge.send(plan.message, host: state.host, target: state.target, paneID: paneID,
+                                           expected: expected, quietSeconds: Self.nudgeQuietSeconds)
+        // Account for a possible send even if a refresh or edit cancelled
+        // this task while the remote command was running.
+        let saved = automations.retryState(for: ref, agent: plan.agent)
+        retry = saved
+        let mayHaveSubmitted = (try? result.get()).map { $0 == .sent } ?? true
+        retry.finish(reservation, mayHaveSubmitted: mayHaveSubmitted, at: Date())
+        if retry != saved { automations.storeRetryState(retry, for: ref, agent: plan.agent) }
+        guard nudgeTasks[ref]?.id == pending.id else { return }
+        let latest = state.faults[paneID]
+        let sameAgent = state.liveAgent(for: ref) == plan.agent
+        let sameFault = fault.map { latest?.isSameOccurrence(as: $0) == true } ?? false
+        let sameRule = fault == nil && state.terminalRuleStates[ref]?[plan.ruleID] == true
+        let sameStop = sameAgent && (sameFault || sameRule)
+        nudgeTasks[ref] = nil
         switch result {
         case .success(.sent):
-            continueTries.record("\(state.id)/\(paneID)", count: attempt, for: fault)
-            state.faultTracker.noteNudge(paneID, at: Date())
-            post(.autoContinued, state, paneID, detail: "Sent “\(message)” · try \(attempt) of \(autoContinueAttempts)", banner: false)
+            if sameStop, fault != nil { state.faultTracker.noteNudge(paneID, at: Date()) }
+            post(.autoContinued, state, paneID,
+                 detail: "Sent “\(plan.message)” · try \(reservation.number) of \(AutomationRetryState.sendLimit)", banner: false)
+            if fault != nil, let latest, sameAgent, !sameStop {
+                _ = scheduleNudge(state, paneID: paneID, fault: latest)
+            }
             state.refreshRequested = true
         case .success(.busy):
-            startNudge(state, paneID: paneID, fault: fault, attempt: attempt, after: .seconds(Self.nudgeQuietSeconds))
-        case .success(.gone):
-            state.faultTracker.abandon(paneID)
+            if sameStop {
+                startNudge(state, ref: ref, fault: fault, plan: plan, attempt: attempt, after: .seconds(Self.nudgeQuietSeconds))
+            }
+        case .success(.gone), .success(.changed):
+            if sameStop, fault != nil { state.faultTracker.abandon(paneID) }
+            state.refreshRequested = true
         case .success(.draft):
-            state.faultTracker.abandon(paneID)
+            if sameStop, fault != nil { state.faultTracker.abandon(paneID) }
             post(.gaveUp, state, paneID, detail: "Not sent: its prompt holds unsent text")
         case let .failure(failure):
-            state.faultTracker.abandon(paneID)
+            if sameStop, fault != nil { state.faultTracker.abandon(paneID) }
             post(.gaveUp, state, paneID, detail: "Could not send: \(failure.detail.isEmpty ? failure.kind.rawValue : failure.detail)")
         }
     }

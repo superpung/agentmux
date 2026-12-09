@@ -11,6 +11,7 @@ struct InboxItem: Codable, Identifiable, Equatable, Sendable {
         case needsInput
         case usageLimit
         case error
+        case automationMatched
         case autoContinued
         case gaveUp
     }

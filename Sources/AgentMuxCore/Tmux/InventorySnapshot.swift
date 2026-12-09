@@ -333,6 +333,7 @@ public struct InventorySnapshot: Sendable, Equatable {
     public var agentStates: [String: String] = [:]
     /// Verified live approval dialogs; only process identity and a digest leave the target.
     public var approvals: [String: AgentApproval.Request] = [:]
+    public var terminalRuleMatches: [Int: Bool] = [:]
     /// Panes whose agent is waiting out an API retry (shown on its screen).
     public var retrying: Set<String> = []
     /// Pane id → why its agent's last turn stopped short (usage limit or an

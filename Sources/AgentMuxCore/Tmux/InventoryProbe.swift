@@ -20,7 +20,8 @@ public enum InventoryProbe {
 
     /// `nonce` (ASCII letters and digits) marks the start and end of the
     /// output, so remote text can never fake the end of the probe.
-    public static func script(tmux: TmuxInvocation, nonce: String, approvalAgents: [String: AgentApproval.Agent] = [:]) -> String {
+    public static func script(tmux: TmuxInvocation, nonce: String, approvalAgents: [String: AgentApproval.Agent] = [:],
+                              terminalRules: [TerminalRuleProbe.Watch] = []) -> String {
         precondition(!nonce.isEmpty && nonce.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) })
         let binary = ShellQuote.word(tmux.executable ?? "tmux")
         let flags = ShellQuote.command(Array(tmux.argv.dropFirst()))
@@ -29,6 +30,7 @@ public enum InventoryProbe {
         T=\(binary)
         tm() { "$T" \(flags) "$@"; }
         \(codexModelReader)
+        \(AgentFaultScreen.reader)
         echo "@@begin 1 \(nonce)"
         echo "@@uid $(id -u 2>/dev/null)"
         echo "@@os $(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d '"' | head -n 1)"
@@ -227,7 +229,16 @@ public enum InventoryProbe {
               # own retries are spent), so the turn stopped on it. Only the
               # error code and quota fields are read, never the message.
               pe=""; [ -n "$pts" ] && pe=$(date -d "$pts" +%s 2>/dev/null)
-              case "$cerr" in ""|-) ;; *) [ -n "$clpane" ] && echo "@@fault $clpane claude $(printf '%s' "$cerr" | tr ',' ' ') ${re:--} ${pe:--}" ;; esac
+              if [ -n "$clpane" ] && [ -n "$cerr" ] && [ "$cerr" != "-" ]; then
+                case "${cerr%%,*}" in
+                  server_error|unknown|overloaded_error|api_error|timeout)
+                    livecode=$(tm capture-pane -p -J -t "$clpane" 2>/dev/null | agent_fault_code claude)
+                    case "$livecode" in
+                      connection_error|service_error|content_restricted) cerr="$livecode,${cerr#*,}" ;;
+                    esac ;;
+                esac
+                echo "@@fault $clpane claude $(printf '%s' "$cerr" | tr ',' ' ') ${re:--} ${pe:--}"
+              fi
               [ -n "$clpane" ] && [ -n "$re" ] && echo "@@active $clpane $(( $(date +%s) - re ))"
               # Context size = the last assistant turn's prompt (input + cached +
               # cache-creation tokens), from a bounded tail. Numbers only.
@@ -320,6 +331,7 @@ public enum InventoryProbe {
                 done
               fi
             fi
+            cturn_at=""
             if [ -n "$cpane" ] && [ -n "$crf" ]; then
               cage=$(( $(date +%s) - $(stat -c %Y "$crf" 2>/dev/null) ))
               # Last active = the last real turn event, not the file mtime (Codex
@@ -327,6 +339,7 @@ public enum InventoryProbe {
               # to mtime if none is found. Only timestamps are read.
               rts=$(tac "$crf" 2>/dev/null | jq -r 'select((.type=="event_msg" and (.payload.type=="task_started" or .payload.type=="task_complete" or .payload.type=="turn_aborted" or .payload.type=="agent_message" or .payload.type=="item_completed")) or .type=="response_item") | .timestamp // empty' 2>/dev/null | head -n 1)
               re=$(date -d "$rts" +%s 2>/dev/null)
+              cturn_at="$re"
               if [ -n "$re" ]; then echo "@@active $cpane $(( $(date +%s) - re ))"; else echo "@@active $cpane $cage"; fi
               recent=$(tail -n 500 "$crf" 2>/dev/null | jq -rc 'if .type=="event_msg" and (.payload.type=="task_started" or .payload.type=="task_complete" or .payload.type=="turn_aborted") then "T "+.payload.type elif .type=="event_msg" and .payload.type=="token_count" then "U \\(.payload.info.last_token_usage.input_tokens // 0) \\(.payload.info.model_context_window // 0) \\(.payload.rate_limits.primary.used_percent // "-")" else empty end' 2>/dev/null)
               cst=$(case "$(printf '%s\\n' "$recent" | grep '^T ' | tail -n 1)" in *task_started) echo working ;; *task_complete|*turn_aborted) echo idle ;; esac)
@@ -348,30 +361,24 @@ public enum InventoryProbe {
               cmodel=$(codex_model "$crf" "${pch:-$HOME/.codex}/config.toml")
               [ -n "$cmodel" ] && printf '@@model %s %s\\n' "$cpane" "$cmodel"
             fi
-            # Codex writes no error to its rollout; its screen shows one as a
-            # "■ " history line. One after the last "• " output line means the
-            # turn stopped on it. Reduced here to a class; the line itself never
-            # leaves. "■ Conversation interrupted" is the user's Esc.
+            # Codex reports stops in its native terminal error or restriction
+            # card. Reduce these to known codes inside the container.
             if [ -n "$cpane" ]; then
               ccap=$(tm capture-pane -p -J -S -80 -t "$cpane" 2>/dev/null)
               # Reconnecting after a dropped stream, in its status line.
               printf '%s\\n' "$ccap" | tail -n 12 | grep -qE '\(codexRetryPattern)' && echo "@@retrying $cpane"
-              cf=$(printf '%s\\n' "$ccap" | awk '/^[[:space:]]*• /{e=""} /^[[:space:]]*■ /{e=$0} END{print e}')
-              # The last tool output before it stopped (timestamp only), as
-              # for Claude, from a bounded tail of the rollout.
-              cpe=""; cpt=""
-              case "$cf" in ""|*[Ii]nterrupted*) ;; *)
-                [ -n "$crf" ] && cpt=$(tail -n 3000 "$crf" 2>/dev/null | jq -r 'select(.type=="response_item" and (.payload.type=="function_call_output" or .payload.type=="custom_tool_call_output")) | .timestamp // empty' 2>/dev/null | tail -n 1)
-                [ -n "$cpt" ] && cpe=$(date -d "$cpt" +%s 2>/dev/null) ;;
-              esac
-              case "$cf" in
-                "") ;;
-                *[Ii]nterrupted*) ;;
-                *"usage limit"*|*"hit your"*) echo "@@fault $cpane codex usage_limit - - - - ${cpe:--}" ;;
-                *'"status":429'*|*'"status": 429'*|*" 429 "*) echo "@@fault $cpane codex error - - - - ${cpe:--}" ;;
-                *"context window"*|*context_length*|*[Uu]nauthorized*|*invalid_request*|*"Bad Request"*|*'"status":40'*|*'"status": 40'*) echo "@@fault $cpane codex fatal - - - - ${cpe:--}" ;;
-                *) echo "@@fault $cpane codex error - - - - ${cpe:--}" ;;
-              esac
+              ccode=$(printf '%s\\n' "$ccap" | agent_fault_code codex)
+              if [ -n "$ccode" ]; then
+                cpe=""; cpt=""; cstop_at=""
+                case "$ccode" in connection_error|service_error)
+                  # A new turn distinguishes two identical stops even when it
+                  # finished between polls. With no rollout, use the screen alone.
+                  cstop_at="$cturn_at"
+                  [ -n "$crf" ] && cpt=$(tail -n 3000 "$crf" 2>/dev/null | jq -r 'select(.type=="response_item" and (.payload.type=="function_call_output" or .payload.type=="custom_tool_call_output")) | .timestamp // empty' 2>/dev/null | tail -n 1)
+                  [ -n "$cpt" ] && cpe=$(date -d "$cpt" +%s 2>/dev/null) ;;
+                esac
+                echo "@@fault $cpane codex $ccode - - - ${cstop_at:--} ${cpe:--}"
+              fi
             fi
           fi
         done
@@ -416,6 +423,7 @@ public enum InventoryProbe {
           done
         fi
         \(approvalProbe)
+        \(TerminalRuleProbe.matchScript(terminalRules))
         echo "@@end \(nonce)"
 
         """
@@ -516,6 +524,11 @@ public enum InventoryProbe {
                 if isID(Substring(rest), "%") { snapshot.retrying.insert(rest) }
             } else if let rest = line.dropPrefix("@@approval "), let parsed = AgentApproval.parse(rest) {
                 snapshot.approvals[parsed.pane] = parsed.request
+            } else if let rest = line.dropPrefix("@@rulematch ") {
+                let fields = rest.split(separator: " ")
+                if fields.count == 2, let token = Int(fields[0]), token >= 0, fields[1] == "0" || fields[1] == "1" {
+                    snapshot.terminalRuleMatches[token] = fields[1] == "1"
+                }
             } else if let rest = line.dropPrefix("@@fault ") {
                 let f = rest.split(separator: " ")
                 if f.count >= 2, isID(f[0], "%"), let fault = AgentFault.parse(f.dropFirst()) {

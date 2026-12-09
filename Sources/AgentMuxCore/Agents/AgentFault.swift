@@ -10,6 +10,20 @@ public struct AgentFault: Sendable, Hashable {
         case error
     }
 
+    public enum Scenario: String, CaseIterable, Codable, Sendable {
+        case connectionError
+        case serviceError
+        case rateLimited
+        case usageLimit
+        case contentRestricted
+        case otherError
+
+        /// Only positively identified transient failures can submit messages.
+        public var allowsMessage: Bool {
+            self == .connectionError || self == .serviceError
+        }
+    }
+
     public var kind: Kind
     /// The agent's error code ("server_error", "unknown", …), when it gives one.
     public var code: String?
@@ -17,16 +31,14 @@ public struct AgentFault: Sendable, Hashable {
     public var resetsAt: Int?
     /// Which limit was hit ("five_hour", "seven_day"), when known.
     public var limitWindow: String?
-    /// When the error was written, in epoch seconds, which tells one
-    /// occurrence from the next. Nil when the agent gives no time (Codex).
+    /// When the error was written or its turn was last active, in epoch
+    /// seconds. Nil when the probe has only terminal evidence.
     public var occurredAt: Int?
-    /// Whether asking the agent to continue can help: a dropped connection,
-    /// a server error or a transient rate limit, but not a usage limit, an
-    /// auth or billing problem, or a request the API rejects outright.
+    /// Whether the probe verified a connection or service error that can
+    /// trigger a recovery message.
     public var isRetryable: Bool
     /// When the agent's last tool call before it stopped completed, in epoch
-    /// seconds (the agent's own clock), if it made one. Whether this moved
-    /// on since the previous fault tells progress from failing again.
+    /// seconds (the agent's own clock), if it made one.
     public var progressAt: Int?
 
     public init(kind: Kind, code: String? = nil, resetsAt: Int? = nil, limitWindow: String? = nil,
@@ -40,8 +52,16 @@ public struct AgentFault: Sendable, Hashable {
         self.progressAt = progressAt
     }
 
-    /// Claude error codes that a later attempt can get past.
-    static let retryableClaudeCodes: Set<String> = ["server_error", "unknown", "rate_limit", "overloaded_error", "api_error", "timeout"]
+    public var scenario: Scenario {
+        if kind == .usageLimit { return .usageLimit }
+        switch code {
+        case "connection_error": return .connectionError
+        case "service_error": return .serviceError
+        case "rate_limit": return .rateLimited
+        case "content_restricted": return .contentRestricted
+        default: return .otherError
+        }
+    }
 
     /// Parses the probe's `@@fault` fields after the pane id:
     /// `<agent> <code> <quota status> <resets at> <limit window> <epoch>
@@ -51,24 +71,16 @@ public struct AgentFault: Sendable, Hashable {
         guard f.count >= 2, let agent = f[0], let code = f[1] else { return nil }
         func field(_ i: Int) -> String? { i < f.count ? f[i] : nil }
         let progressAt = field(6).flatMap(Int.init)
-        switch agent {
-        case "claude":
-            if code == "rate_limit", field(2) == "rejected" {
-                return AgentFault(kind: .usageLimit, code: code, resetsAt: field(3).flatMap(Int.init),
-                                  limitWindow: field(4), occurredAt: field(5).flatMap(Int.init), isRetryable: false,
-                                  progressAt: progressAt)
-            }
-            return AgentFault(kind: .error, code: code, occurredAt: field(5).flatMap(Int.init),
-                              isRetryable: retryableClaudeCodes.contains(code), progressAt: progressAt)
-        case "codex":
-            switch code {
-            case "usage_limit": return AgentFault(kind: .usageLimit, isRetryable: false, progressAt: progressAt)
-            case "fatal": return AgentFault(kind: .error, code: "fatal", isRetryable: false, progressAt: progressAt)
-            default: return AgentFault(kind: .error, isRetryable: true, progressAt: progressAt)
-            }
-        default:
-            return nil
+        guard agent == "codex" || agent == "claude" else { return nil }
+        let occurredAt = field(5).flatMap(Int.init)
+        if code == "usage_limit" || (code == "rate_limit" && field(2) == "rejected") {
+            return AgentFault(kind: .usageLimit, code: code, resetsAt: field(3).flatMap(Int.init),
+                              limitWindow: field(4), occurredAt: occurredAt, isRetryable: false,
+                              progressAt: progressAt)
         }
+        return AgentFault(kind: .error, code: code, occurredAt: occurredAt,
+                          isRetryable: code == "connection_error" || code == "service_error",
+                          progressAt: progressAt)
     }
 
     /// A short description for a notification ("Connection error",
@@ -83,8 +95,9 @@ public struct AgentFault: Sendable, Hashable {
             }
         case .error:
             switch code {
-            case "server_error", "api_error": return "Server error"
-            case "unknown": return "Connection error"
+            case "connection_error": return "Connection error"
+            case "service_error", "server_error", "api_error": return "Server error"
+            case "content_restricted": return "Content restricted"
             case "overloaded_error": return "API overloaded"
             case "rate_limit": return "Rate limited"
             case "timeout": return "Request timed out"
@@ -100,7 +113,7 @@ public struct AgentFault: Sendable, Hashable {
     /// Whether two observations are the same occurrence: same kind, and the
     /// same write time when both have one.
     public func isSameOccurrence(as other: AgentFault) -> Bool {
-        guard kind == other.kind else { return false }
+        guard kind == other.kind, code == other.code else { return false }
         if let a = occurredAt, let b = other.occurredAt { return a == b }
         return true
     }
@@ -153,6 +166,7 @@ public struct FaultTracker: Sendable {
 
     /// Stops tries for `pane` until its fault clears or a new one starts.
     public mutating func abandon(_ pane: String) {
+        spells[pane]?.nudgedAt = nil
         spells[pane]?.isAbandoned = true
     }
 
@@ -166,44 +180,5 @@ public struct FaultTracker: Sendable {
     /// The fault `pane` shows now, if any.
     public func fault(_ pane: String) -> AgentFault? {
         spells[pane]?.fault
-    }
-}
-
-/// How many times in a row each agent has been asked to continue. A try
-/// counts toward the limit only while the agent gets nowhere: if a tool call
-/// completed after the fault the last try was for, the try worked, and the
-/// agent's next fault starts over at the first try. A turn that ends without
-/// a fault starts over too.
-public struct ContinueTries: Sendable {
-    private struct Record: Sendable {
-        var count: Int
-        /// The last tool call behind the fault this count is for.
-        var progressAt: Int?
-    }
-
-    private var records: [String: Record] = [:]
-
-    public init() {}
-
-    /// The number of the next try for `key`, stopped by `fault` (1 for the
-    /// first).
-    public mutating func next(_ key: String, for fault: AgentFault) -> Int {
-        // Both times known: a tool call the probe missed the last time
-        // (beyond its window) must not pass for progress.
-        if let before = records[key]?.progressAt, let now = fault.progressAt, now > before {
-            records[key] = nil
-        }
-        return (records[key]?.count ?? 0) + 1
-    }
-
-    /// `count` tries so far for `key`, the last one for `fault` (also the
-    /// count past the limit when the tries were given up).
-    public mutating func record(_ key: String, count: Int, for fault: AgentFault) {
-        records[key] = Record(count: count, progressAt: fault.progressAt)
-    }
-
-    /// The agent finished a turn without a fault.
-    public mutating func reset(_ key: String) {
-        records[key] = nil
     }
 }

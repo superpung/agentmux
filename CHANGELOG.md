@@ -8,6 +8,23 @@ features and may change behavior; a patch version only fixes). Commits follow
 
 ## [Unreleased]
 
+### Added
+
+- The **Automation** panel lists enabled rules, with editing and deletion in
+  the same place. New rules can match text copied from a live terminal preview.
+  Notifications, recovery messages configured ahead of an error, and
+  one-time Yes approvals all use the same panel, with defaults in
+  **Settings ▸ Automation**.
+- Each message rule can pause itself when its condition returns within a
+  minute of sending. This protection starts enabled and can be edited per
+  rule. The inbox records the reason and the rule offers **Resume**.
+
+### Changed
+
+- Automatic messages share a fixed limit of three sends per running agent
+  in any 15 minutes. Short-lived activity changes and app restarts preserve
+  the send history.
+
 ## [0.6.3] - 2026-12-03
 
 ### Fixed

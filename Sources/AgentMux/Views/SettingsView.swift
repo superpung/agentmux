@@ -20,6 +20,9 @@ struct SettingsView: View {
             ContainersSettings()
                 .tabItem { Label("Containers", systemImage: "shippingbox") }
                 .tag("containers")
+            AutomationSettings()
+                .tabItem { Label("Automation", systemImage: "bolt") }
+                .tag("automation")
             ShortcutsSettings()
                 .tabItem { Label("Shortcuts", systemImage: "keyboard") }
                 .tag("shortcuts")
@@ -33,11 +36,8 @@ private struct GeneralSettings: View {
     @AppStorage("notificationsEnabled") private var notificationsEnabled = true
     @AppStorage(NotificationSound.needsYouKey) private var needsYouSound = NotificationSound.needsYouDefault
     @AppStorage(NotificationSound.doneKey) private var doneSound = NotificationSound.doneDefault
-    @AppStorage("autoContinueEnabled") private var autoContinueEnabled = false
     @AppStorage(UpdateChecker.enabledKey) private var checkForUpdates = true
     @AppStorage(MenuBarContent.showsResourcesKey) private var menuBarShowsResources = true
-    @AppStorage("autoContinueMessage") private var autoContinueMessage = "continue"
-    @AppStorage("autoContinueAttempts") private var autoContinueAttempts = 3
 
     /// Installed monospaced families, with the current choice always present.
     private var fontFamilies: [String] {
@@ -65,20 +65,6 @@ private struct GeneralSettings: View {
                 soundPicker("Needs you sound", $needsYouSound)
                 soundPicker("Done sound", $doneSound)
                 Toggle("Check for updates", isOn: $checkForUpdates)
-            }
-            Section {
-                Toggle("Continue agents stopped by an error", isOn: $autoContinueEnabled)
-                TextField("Message", text: $autoContinueMessage, prompt: Text("continue"))
-                    .disabled(!autoContinueEnabled)
-                LabeledContent("Tries in a row") {
-                    HStack(spacing: 8) {
-                        Text("\(autoContinueAttempts)").monospacedDigit().foregroundStyle(.primary)
-                        Stepper("", value: $autoContinueAttempts, in: 1 ... 10).labelsHidden()
-                    }
-                }
-                .disabled(!autoContinueEnabled)
-            } header: {
-                Text("Auto-continue")
             }
             Section {
                 Picker("Terminal theme", selection: Binding(
@@ -124,6 +110,30 @@ private struct GeneralSettings: View {
             } header: {
                 Text("Status bar")
             }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct AutomationSettings: View {
+    @AppStorage("autoContinueEnabled") private var enabled = false
+    @AppStorage("autoContinueMessage") private var message = "continue"
+    @AppStorage(AgentAutomations.defaultPausePreference) private var pauseOnRapidRepeat = true
+
+    var body: some View {
+        Form {
+            Section("Default recovery rule") {
+                Toggle("Send on connection or service errors", isOn: $enabled)
+                TextField("Message", text: $message, prompt: Text("continue"))
+                    .disabled(!enabled)
+                Toggle("Pause on quick repeats", isOn: $pauseOnRapidRepeat)
+                    .disabled(!enabled)
+                    .help("Pause the default rule for this agent when a stop returns within one minute of sending.")
+                Text("Applies when the agent has no rule for that stop. Open Automation in the agent’s status bar to set its own rules.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Text("An agent can send up to \(AutomationRetryState.sendLimit) automatic messages in \(AutomationRetryState.sendWindowMinutes) minutes.")
+                .font(.caption).foregroundStyle(.secondary)
         }
         .formStyle(.grouped)
     }
