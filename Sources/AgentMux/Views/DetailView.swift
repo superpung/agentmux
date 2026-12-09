@@ -205,7 +205,18 @@ struct DetailView: View {
     @ToolbarContentBuilder private var toolbarContent: some ToolbarContent {
         if let ref = model.selection, let agent = model.agentEntry(ref), agent.activity != .unknown {
             ToolbarItem(placement: .navigation) {
-                StatusChip(activity: agent.activity, showsIdle: true, retrying: agent.isRetrying, done: agent.isDone)
+                if agent.activity == .idle, agent.fault == nil, !agent.isDone {
+                    Button {
+                        model.markDoneForReview(ref)
+                    } label: {
+                        StatusChip(activity: agent.activity, showsIdle: true, retrying: agent.isRetrying, done: false)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Mark as Done")
+                    .accessibilityLabel("Idle. Mark as Done")
+                } else {
+                    StatusChip(activity: agent.activity, showsIdle: true, retrying: agent.isRetrying, done: agent.isDone)
+                }
             }
         }
         if let ref = model.selection, let terminal = model.terminal(for: ref) {

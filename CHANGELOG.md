@@ -8,6 +8,12 @@ features and may change behavior; a patch version only fixes). Commits follow
 
 ## [Unreleased]
 
+### Added
+
+- An idle agent can be returned to **Done** for later review by clicking its
+  status in the terminal toolbar or choosing **Mark as Done** in its sidebar
+  menu. Sidebar menus also offer **Close View** without stopping the agent.
+
 ## [0.7.0] - 2026-12-09
 
 ### Added

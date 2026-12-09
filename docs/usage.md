@@ -10,8 +10,17 @@ The [README](../README.md) lists what AgentMux does; this page covers how some o
 - **Cards.** Each tile is a card whose header shows the agent's icon, name, folder and container, how long it has been working or idle, and its status; zoom and close appear on hover.
 - **Focus.** Keys go to one tile at a time, the one with the accent ring. Click a tile, or use ⌘] / ⌘[, to move focus. ⇧⌘↩ (or double-clicking a header) zooms the focused tile to the full area and back; the others keep running and keep their size.
 - **Rearranging.** Drag a tile's header onto another tile to swap the two. Tiles move into place as they join, leave, zoom or swap; their terminals take their new size once and fade in.
-- **Closing.** A tile's × (or ⌘-clicking its row again) takes it out; its mirror stays warm like any recently viewed agent.
+- **Closing.** A tile's × (or ⌘-clicking its row again) takes it out; its mirror stays warm like any recently viewed agent. **Close View** in a sidebar row's menu closes that mirror without stopping the agent.
 - Each tile sizes its agent's tmux window to the tile, as the single view does with the full area. If you also have that window attached elsewhere, you see it at the tile's size while the tile is open.
+
+## Done and review
+
+**Done** is the review queue: it means the agent has a response for you to
+check, not that the agent should be closed. Opening a Done agent marks it seen.
+If you need to leave before finishing the review, click **Idle** in the
+terminal's upper-left toolbar or choose **Mark as Done** from the agent's
+sidebar menu. It returns to Done until you open it again. Starting new work,
+needing input or stopping on an error clears this manual review mark.
 
 ## Automation for an agent
 

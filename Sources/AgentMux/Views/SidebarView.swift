@@ -128,6 +128,7 @@ struct SidebarView: View {
                     ForEach(filteredPanes) { pane in
                         PaneRow(entry: pane, showDevice: model.showsPaneDeviceBadge)
                             .tag(pane.ref)
+                            .contextMenu { closeViewButton(pane.ref) }
                     }
                 }
             }
@@ -199,6 +200,13 @@ struct SidebarView: View {
             Button("Cancel Scheduled Send") { model.cancelNudge(agent.ref) }
             Divider()
         }
+        if agent.activity == .idle, agent.fault == nil, !agent.isDone {
+            Button {
+                model.markDoneForReview(agent.ref)
+            } label: {
+                Label("Mark as Done", systemImage: "checkmark.circle")
+            }
+        }
         Button(model.isPinned(agent.identityKey) ? "Unpin" : "Pin") {
             model.togglePin(agent.identityKey)
         }
@@ -206,6 +214,18 @@ struct SidebarView: View {
         if model.customName(agent.identityKey) != nil {
             Button("Reset Name") { model.setCustomName(agent.identityKey, "") }
         }
+        Divider()
+        closeViewButton(agent.ref)
+    }
+
+    private func closeViewButton(_ ref: PaneRef) -> some View {
+        Button {
+            model.closeView(ref)
+        } label: {
+            Label("Close View", systemImage: "xmark.circle")
+        }
+        .disabled(model.terminal(for: ref) == nil && model.selection != ref
+                  && !model.tiles.contains(ref) && !model.poppedOut.contains(ref))
     }
 
     private var viewOptionsMenu: some View {

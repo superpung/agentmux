@@ -204,6 +204,17 @@ final class AppModel {
     /// agent's place in the sidebar until they leave it, so a row does not
     /// move away as it is clicked.
     private(set) var heldDone: Set<PaneRef> = []
+    /// Idle agents the user put back in the review queue. Unlike a finished
+    /// notification, this does not create an inbox item or a Dock badge.
+    private(set) var reviewMarks: Set<PaneRef> = {
+        guard let data = UserDefaults.standard.data(forKey: "reviewMarks"),
+              let refs = try? JSONDecoder().decode([PaneRef].self, from: data)
+        else { return [] }
+        return Set(refs)
+    }()
+    /// A mark made while its agent is visible must survive until that view is
+    /// left; otherwise the same visibility pass would immediately consume it.
+    @ObservationIgnored private var protectedReviewMarks: Set<PaneRef> = []
     /// When each agent's activity last changed, as seen by the app.
     private(set) var activitySince: [PaneRef: Date] = [:]
     @ObservationIgnored private var savedSince = SavedSince.load()
@@ -1028,6 +1039,7 @@ final class AppModel {
                 let activity = newActivities[pane] ?? .unknown
                 return activity != .working && !activity.needsAttention
             }
+            reconcileReviewMarks(state, activities: newActivities, faults: newFaults)
             noteActivityTransitions(state, old: state.activities, new: newActivities, faults: newFaults,
                                     textEvents: textEvents)
             state.activities = newActivities
@@ -1237,14 +1249,32 @@ final class AppModel {
 
     /// Done while no one was looking, and not busy since.
     func isDone(_ ref: PaneRef, _ activity: AgentActivity) -> Bool {
-        activity != .working && !activity.needsAttention && inbox.unreadFinished.contains(ref)
+        let finished = activity != .working && !activity.needsAttention && inbox.unreadFinished.contains(ref)
+        let markedForReview = activity == .idle && reviewMarks.contains(ref)
+        return finished || markedForReview
+    }
+
+    /// Puts an ordinary idle agent back in Done, so it can be reviewed later.
+    /// A mark made on the visible agent is protected until that view is left.
+    func markDoneForReview(_ ref: PaneRef) {
+        guard let agent = agentEntry(ref), agent.activity == .idle, agent.fault == nil, !agent.isDone else { return }
+        guard reviewMarks.insert(ref).inserted else { return }
+        if isOnScreen(ref) { protectedReviewMarks.insert(ref) }
+        saveReviewMarks()
     }
 
     /// Agents on screen have been seen: their notifications are read and
     /// their banners withdrawn.
     private func markOnScreenSeen() {
         let onScreen = Set(visibleRefs + poppedOut).filter(isOnScreen)
-        let done = onScreen.intersection(inbox.unreadFinished)
+        let protected = protectedReviewMarks.intersection(onScreen)
+        let reviewedMarks = onScreen.intersection(reviewMarks).subtracting(protected)
+        if !reviewedMarks.isEmpty {
+            reviewMarks.subtract(reviewedMarks)
+            saveReviewMarks()
+        }
+        protectedReviewMarks = protected
+        let done = onScreen.intersection(inbox.unreadFinished).union(reviewedMarks)
         if !onScreen.isEmpty { notifier.withdraw(inbox.markRead { onScreen.contains($0.ref) }) }
         let held = heldDone.intersection(onScreen).union(done)
         if held != heldDone { heldDone = held }
@@ -1253,6 +1283,35 @@ final class AppModel {
     /// Clears every agent's done mark without opening them.
     func markAllDoneSeen() {
         notifier.withdraw(inbox.markRead { $0.kind == .finished })
+        guard !reviewMarks.isEmpty else { return }
+        reviewMarks.removeAll()
+        protectedReviewMarks.removeAll()
+        saveReviewMarks()
+    }
+
+    /// A review mark belongs to one idle process generation. New work, a fault,
+    /// a replaced tmux server or a vanished pane makes the old mark obsolete.
+    private func reconcileReviewMarks(_ state: TargetState, activities: [String: AgentActivity],
+                                      faults: [String: AgentFault]) {
+        let stale = reviewMarks.filter { ref in
+            guard ref.targetID == state.id else { return false }
+            return state.ref(for: ref.paneID) != ref
+                || state.detections[ref.paneID]?.kind.isAgent != true
+                || activities[ref.paneID] != .idle
+                || faults[ref.paneID] != nil
+        }
+        guard !stale.isEmpty else { return }
+        reviewMarks.subtract(stale)
+        protectedReviewMarks.subtract(stale)
+        saveReviewMarks()
+    }
+
+    private func saveReviewMarks() {
+        if reviewMarks.isEmpty {
+            UserDefaults.standard.removeObject(forKey: "reviewMarks")
+        } else if let data = try? JSONEncoder().encode(Array(reviewMarks)) {
+            UserDefaults.standard.set(data, forKey: "reviewMarks")
+        }
     }
 
     /// Stamps when each agent's activity changed. On a target's first
