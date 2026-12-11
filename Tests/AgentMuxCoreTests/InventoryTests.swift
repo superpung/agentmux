@@ -152,7 +152,38 @@ arg -p
     @Test func parsesScreenStates() throws {
         let snapshot = try InventoryProbe.parse(fixture, nonce: nonce)
         #expect(snapshot.screenStates["%26"] == "working")
+        #expect(snapshot.screenSignals["%26"] == nil) // older probes had no reason field
         #expect(snapshot.screenStates["%bad"] == nil) // not a valid pane id
+    }
+
+    @Test func diagnosticsDistinguishTheTitleSpinnerFromAnOldCompletion() throws {
+        let completion = "2026-11-17T07:03:51.738Z"
+        let input = fixture.replacingOccurrences(of: "@@end \(nonce)", with: """
+        @@logstate %27 idle 7200 task_complete \(completion)
+        @@screenstate %27 - skippedForLog
+        @@screenstate %26 working interrupt
+        @@end \(nonce)
+        """)
+        let previous = try InventoryProbe.parse(
+            input.replacingOccurrences(of: "title_with_tab", with: "⠋ private title"), nonce: nonce
+        )
+        let current = try InventoryProbe.parse(input, nonce: nonce)
+        let agent = try #require(AgentDetector.detect(current)["%27"])
+        #expect(previous.screenStates["%27"] == nil)
+        #expect(previous.screenSignals["%27"] == .skippedForLog)
+        #expect(previous.screenSignals["%26"] == .interrupt)
+        #expect(ActivityDetector.observe(pane: "%27", agent: agent, in: previous).activity == .working)
+        #expect(ActivityDetector.observe(pane: "%27", agent: agent, in: current).activity == .idle)
+
+        let before = ActivityDetector.diagnosticDescription(pane: "%27", agent: agent, in: previous)
+        let after = ActivityDetector.diagnosticDescription(pane: "%27", agent: agent, in: current)
+        #expect(before.contains("reason=\"title: codex running\""))
+        #expect(before.contains("title-spinner=yes"))
+        #expect(after.contains("title-spinner=no"))
+        #expect(before.contains("screen=-/skippedForLog"))
+        #expect(before.contains("last-turn=task_complete@\(completion)"))
+        #expect(after.contains("last-turn=task_complete@\(completion)"))
+        #expect(!before.contains("private title"))
     }
 
     @Test func parsesLogStateAndUsage() throws {
@@ -175,6 +206,7 @@ arg -p
         """
         let s = try InventoryProbe.parse(out, nonce: nonce)
         #expect(s.logStates["%2"] == "working")
+        #expect(s.codexTurns["%2"] == nil) // older probes only emitted the verdict
         #expect(s.agentStates == ["%9": "waiting-approval", "%10": "busy"])
         #expect(s.retrying == ["%10"])
         #expect(s.usage["%2"]?.contextTokens == 110247)
@@ -253,6 +285,73 @@ arg -p
     @Test func malformedRowsAreIgnored() throws {
         let odd = fixture.replacingOccurrences(of: "@@section panes\n", with: "@@section panes\nnot a row\n%x 1 0 1 1\n")
         #expect(try InventoryProbe.parse(odd, nonce: nonce).panes.count == 5)
+    }
+}
+
+@Suite struct CodexCompletionTrackerTests {
+    private let baseline: TimeInterval = 1_796_972_400
+    private let thread = "01a29900-1111-7000-8000-111111111111"
+    private let otherThread = "01a29900-2222-7000-8000-222222222222"
+    private let firstTurn = "01a29900-3333-7000-8000-333333333333"
+    private let secondTurn = "01a29900-4444-7000-8000-444444444444"
+
+    private func snapshot(at seconds: TimeInterval = 0, ended: TimeInterval? = nil, turn: String? = nil,
+                          threadID: String? = nil, title: String = "Ready", ticks: Int = 789,
+                          verified: Bool = true) throws -> InventorySnapshot {
+        let endedAt = ended.map { Date(timeIntervalSince1970: baseline + $0).ISO8601Format() } ?? "-"
+        let row = verified
+            ? "@@codexcompletion %27 2182058 \(ticks) \(threadID ?? thread) \(baseline + seconds) \(endedAt) \(turn ?? "-")"
+            : ""
+        let input = fixture
+            .replacingOccurrences(of: "title_with_tab", with: title)
+            .replacingOccurrences(of: "start 789", with: "start \(ticks)")
+            .replacingOccurrences(of: "@@end \(nonce)", with: "\(row)\n@@end \(nonce)")
+        return try InventoryProbe.parse(input, nonce: nonce)
+    }
+
+    private func observe(_ snapshot: InventorySnapshot, _ tracker: inout CodexCompletionTracker) -> Set<String> {
+        tracker.update(snapshot: snapshot, detections: AgentDetector.detect(snapshot))
+    }
+
+    @Test func droppingTheTitleSpinnerDoesNotCompleteAnOldTurn() throws {
+        var tracker = CodexCompletionTracker()
+        let working = try snapshot(ended: -60, turn: firstTurn, title: "⠋ Restoring")
+        let idle = try snapshot(at: 10, ended: -60, turn: firstTurn)
+        let agent = try #require(AgentDetector.detect(working)["%27"])
+        #expect(ActivityDetector.observe(pane: "%27", agent: agent, in: working).activity == .working)
+        #expect(ActivityDetector.observe(pane: "%27", agent: agent, in: idle).activity == .idle)
+        #expect(observe(working, &tracker).isEmpty)
+        #expect(observe(idle, &tracker).isEmpty)
+    }
+
+    @Test func aTurnBetweenIdlePollsIsReportedExactlyOnce() throws {
+        var tracker = CodexCompletionTracker()
+        #expect(try observe(snapshot(ended: -60, turn: firstTurn), &tracker).isEmpty)
+        let completed = try snapshot(at: 10, ended: 7, turn: secondTurn)
+        #expect(observe(completed, &tracker) == ["%27"])
+        #expect(observe(completed, &tracker).isEmpty)
+        #expect(try observe(snapshot(at: 20, verified: false), &tracker).isEmpty)
+        #expect(try observe(snapshot(at: 23, ended: 7, turn: secondTurn), &tracker).isEmpty)
+        #expect(try observe(snapshot(at: 25, ended: 24, turn: secondTurn), &tracker).isEmpty)
+        #expect(try observe(snapshot(at: 30, ended: 27, turn: firstTurn), &tracker).isEmpty)
+    }
+
+    @Test func oldHistoryAfterReplacingAConversationOrProcessBecomesTheBaseline() throws {
+        var tracker = CodexCompletionTracker()
+        #expect(try observe(snapshot(), &tracker).isEmpty)
+        #expect(try observe(snapshot(at: 10, ended: 9, turn: firstTurn, threadID: otherThread), &tracker).isEmpty)
+        #expect(try observe(snapshot(at: 20, ended: 17, turn: secondTurn, threadID: otherThread, ticks: 790), &tracker).isEmpty)
+        #expect(try observe(snapshot(at: 30, ended: 21, turn: firstTurn, threadID: otherThread, ticks: 790), &tracker) == ["%27"])
+    }
+
+    @Test func missingLogKeepsTheKnownConversationButNeverGuessesADifferentOne() throws {
+        var tracker = CodexCompletionTracker()
+        #expect(try observe(snapshot(), &tracker).isEmpty)
+        #expect(try observe(snapshot(at: 10, verified: false), &tracker).isEmpty)
+        #expect(try observe(snapshot(at: 20, ended: 12, turn: firstTurn), &tracker) == ["%27"])
+        var mismatched = try snapshot(at: 40, ended: 36, turn: secondTurn)
+        mismatched.agents[2182058]?.startTicks = 999
+        #expect(observe(mismatched, &tracker).isEmpty)
     }
 }
 

@@ -26,6 +26,7 @@ final class TargetState: Identifiable {
     /// Why an agent that is not working stopped short, per pane.
     var faults: [String: AgentFault] = [:]
     var faultTracker = FaultTracker()
+    @ObservationIgnored var codexCompletions = CodexCompletionTracker()
     /// Latest successful literal match checks for the rules on each live pane.
     var terminalRuleStates: [PaneRef: [String: Bool]] = [:]
     var lastSuccess: Date?
@@ -592,6 +593,7 @@ final class AppModel {
                 if existing.host.sshDestination != host.sshDestination {
                     autoMode.forgetTarget(target.id)
                     stopNudges(on: target.id)
+                    existing.codexCompletions = CodexCompletionTracker()
                 }
                 if existing.host != host { existing.host = host }
             } else {
@@ -1008,7 +1010,11 @@ final class AppModel {
         guard !Task.isCancelled, state.host.sshDestination == host.sshDestination else { return }
         switch result {
         case .success(var snapshot):
-            let previousServer = state.snapshot?.server
+            let previous = ActivityPollBaseline(
+                snapshot: state.snapshot, detections: state.detections, observedAt: state.lastSuccess,
+                failure: state.lastFailure?.kind, done: donePanes(in: state)
+            )
+            let previousServer = previous.snapshot?.server
             if previousServer != snapshot.server {
                 state.faultTracker = FaultTracker()
                 stopNudges(on: state.id)
@@ -1022,7 +1028,8 @@ final class AppModel {
             }
             state.snapshot = snapshot
             state.snapshotDestination = host.sshDestination
-            state.lastSuccess = Date()
+            let observedAt = Date()
+            state.lastSuccess = observedAt
             state.lastFailure = nil
             if terminals.keys.contains(where: { $0.targetID == state.id }),
                codexAccountsByTarget[state.id] == nil || linkGroupsByTarget[state.id] == nil,
@@ -1040,8 +1047,10 @@ final class AppModel {
                 return activity != .working && !activity.needsAttention
             }
             reconcileReviewMarks(state, activities: newActivities, faults: newFaults)
-            noteActivityTransitions(state, old: state.activities, new: newActivities, faults: newFaults,
-                                    textEvents: textEvents)
+            let finished = noteActivityTransitions(state, old: state.activities, new: newActivities,
+                                                   faults: newFaults, textEvents: textEvents)
+            logActivityChanges(state, previous: previous, snapshot: snapshot, observedAt: observedAt,
+                               activities: newActivities, faults: newFaults, finished: finished)
             state.activities = newActivities
             state.faults = newFaults
             // Let the mirror forward mouse reports only while a live agent holds
@@ -1074,6 +1083,9 @@ final class AppModel {
                 }
             }
         case let .failure(failure):
+            if state.lastFailure?.kind != failure.kind {
+                CommandLog.activity(state.id, "event=poll-failed kind=\(failure.kind.rawValue)")
+            }
             state.lastFailure = failure
             state.terminalRuleStates.removeAll()
             autoMode.pause(state.id)
@@ -1132,47 +1144,90 @@ final class AppModel {
     static func resolveActivities(snapshot: InventorySnapshot, detections: [String: AgentDetection]) -> [String: AgentActivity] {
         var result: [String: AgentActivity] = [:]
         for (paneID, detection) in detections where detection.kind.isAgent {
-            if let request = snapshot.approvals[paneID], request.agent.pid == detection.pid,
-               request.agent.startTicks == detection.startTicks {
-                result[paneID] = .waitingApproval
-                continue
-            }
-            let evidence = detection.pid.flatMap { snapshot.agents[$0] }
-            result[paneID] = ActivityDetector.resolve(
-                kind: detection.kind,
-                logEvent: evidence?.logEvent,
-                logAgeSeconds: evidence?.logAgeSeconds,
-                screenState: snapshot.screenStates[paneID],
-                logState: snapshot.logStates[paneID],
-                title: snapshot.pane(paneID)?.title,
-                agentState: snapshot.agentStates[paneID]
-            ).activity
+            result[paneID] = ActivityDetector.observe(pane: paneID, agent: detection, in: snapshot).activity
         }
         return result
     }
 
-    /// Records what happened to each agent since the last refresh: a turn
-    /// finished (working → idle), it started needing the user, or its turn
-    /// stopped on a usage limit or an error. Each goes to the inbox, with a
-    /// banner unless the agent is on screen. Nothing fires on a target's first
-    /// refresh (no prior state to compare); faults already there are only
-    /// noted, not reported.
+    private struct ActivityPollBaseline {
+        let snapshot: InventorySnapshot?
+        let detections: [String: AgentDetection]
+        let observedAt: Date?
+        let failure: RemoteFailureKind?
+        let done: Set<PaneRef>
+    }
+
+    private func donePanes(in state: TargetState) -> Set<PaneRef> {
+        inbox.unreadFinished.union(reviewMarks).filter { ref in
+            guard state.ref(for: ref.paneID) == ref, state.faults[ref.paneID] == nil,
+                  state.snapshot?.hasRealSession(ref.paneID) == true, let activity = state.activities[ref.paneID]
+            else { return false }
+            return isDone(ref, activity)
+        }
+    }
+
+    private func logActivityChanges(_ state: TargetState, previous: ActivityPollBaseline, snapshot: InventorySnapshot,
+                                    observedAt: Date, activities: [String: AgentActivity], faults: [String: AgentFault],
+                                    finished: [String: InboxItem]) {
+        let priorPoll = previous.observedAt?.ISO8601Format(.init(includingFractionalSeconds: true)) ?? "-"
+        if let failure = previous.failure {
+            CommandLog.activity(state.id, "event=poll-recovered previous-poll=\(priorPoll) from=\(failure.rawValue)", at: observedAt)
+        }
+        for (paneID, activity) in activities {
+            guard let ref = state.ref(for: paneID), let agent = state.detections[paneID] else { continue }
+            let wasDone = previous.done.contains(ref)
+            let done = faults[paneID] == nil && snapshot.hasRealSession(paneID) && isDone(ref, activity)
+            let item = finished[paneID]
+            guard state.activities[paneID] != activity || done != wasDone || item != nil else { continue }
+
+            let before: String
+            if let old = previous.snapshot, let oldAgent = previous.detections[paneID], state.activities[paneID] != nil {
+                before = ActivityDetector.diagnosticDescription(pane: paneID, agent: oldAgent, in: old)
+            } else {
+                before = "-"
+            }
+            let after = ActivityDetector.diagnosticDescription(pane: paneID, agent: agent, in: snapshot)
+            var fields = [
+                "pane=\(paneID)", "previous-poll=\(priorPoll)", "before={\(before)}", "after={\(after)}",
+                "fault=\(state.faults[paneID]?.scenario.rawValue ?? "-")->\(faults[paneID]?.scenario.rawValue ?? "-")",
+                "done=\(wasDone)->\(done)",
+            ]
+            if let item {
+                fields.append("finished-inbox=\(item.id) unread=\(!item.isRead)")
+            } else if done, !wasDone {
+                let source = inbox.unreadFinished.contains(ref) ? "existing-inbox" : "manual-mark"
+                fields.append("done-from=\(source)")
+            }
+            CommandLog.activity(state.id, fields.joined(separator: " "), at: observedAt)
+        }
+    }
+
+    /// Reports newly completed turns and agents that need input or hit a fault.
+    /// Codex completion comes from the same live conversation's rollout, even
+    /// when the whole turn ran between two refreshes.
     private func noteActivityTransitions(_ state: TargetState, old: [String: AgentActivity],
                                          new: [String: AgentActivity], faults: [String: AgentFault],
-                                         textEvents: TerminalRuleEvents) {
+                                         textEvents: TerminalRuleEvents) -> [String: InboxItem] {
         let first = old.isEmpty
         let started = state.faultTracker.update(faults, now: Date(), report: !first)
+        let codexFinished = state.snapshot.map {
+            state.codexCompletions.update(snapshot: $0, detections: state.detections)
+        } ?? []
         reconcilePendingNudges(state, faults: faults)
         defer { scheduleDefaultNudges(state, faults: faults) }
-        guard !first else { return }
+        var finished: [String: InboxItem] = [:]
         for (paneID, now) in new {
-            guard let before = old[paneID], before != now else { continue }
-            if before == .working, now == .idle, faults[paneID] == nil {
-                post(.finished, state, paneID)
-            } else if !before.needsAttention, now.needsAttention {
+            let before = old[paneID]
+            let completed = state.detections[paneID]?.kind == .codex
+                ? codexFinished.contains(paneID)
+                : before == .working && now == .idle
+            if completed, !now.needsAttention, faults[paneID] == nil {
+                finished[paneID] = post(.finished, state, paneID)
+            } else if let before, !before.needsAttention, now.needsAttention {
                 post(.needsInput, state, paneID)
             }
         }
+        guard !first else { return finished }
         for (paneID, fault) in started {
             let notify = state.ref(for: paneID).flatMap { legacyRule(for: $0, scenario: fault.scenario) }
                 .map { $0.enabled && $0.action == .notify } ?? false
@@ -1193,6 +1248,7 @@ final class AppModel {
         for (paneID, ruleIDs) in textEvents.sends where started[paneID] == nil {
             _ = scheduleRuleNudge(state, paneID: paneID, ruleIDs: ruleIDs, fault: faults[paneID])
         }
+        return finished
     }
 
     /// "5-hour limit · resets 4:00 PM"
@@ -1207,15 +1263,17 @@ final class AppModel {
     /// Adds an inbox item for `paneID`; it arrives already read, and without
     /// a banner, when the agent is on screen. An auto-continue is a log entry
     /// next to its error, so it arrives read too.
+    @discardableResult
     private func post(_ kind: InboxItem.Kind, _ state: TargetState, _ paneID: String, detail: String? = nil,
-                      banner: Bool = true, forceBanner: Bool = false) {
-        guard let ref = state.ref(for: paneID) else { return }
+                      banner: Bool = true, forceBanner: Bool = false) -> InboxItem? {
+        guard let ref = state.ref(for: paneID) else { return nil }
         let viewed = isOnScreen(ref)
         let name = agentEntry(ref).map { customName($0.identityKey) ?? $0.title } ?? agentTitle(state, paneID: paneID)
         let item = InboxItem(kind: kind, ref: ref, agent: name, place: state.device.name, detail: detail,
                              isRead: (viewed && !forceBanner) || kind == .autoContinued)
         inbox.add(item)
         if banner, (!viewed || forceBanner), notificationsEnabled { notifier.notify(item) }
+        return item
     }
 
     // MARK: Updates
@@ -1261,6 +1319,7 @@ final class AppModel {
         guard reviewMarks.insert(ref).inserted else { return }
         if isOnScreen(ref) { protectedReviewMarks.insert(ref) }
         saveReviewMarks()
+        CommandLog.activity(ref.targetID, "event=manual-done pane=\(ref.paneID) tmux=\(ref.serverPID)/\(ref.serverStart)")
     }
 
     /// Agents on screen have been seen: their notifications are read and

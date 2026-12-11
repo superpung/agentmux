@@ -31,6 +31,7 @@ public enum InventoryProbe {
         tm() { "$T" \(flags) "$@"; }
         \(codexModelReader)
         \(AgentFaultScreen.reader)
+        \(CodexCompletionProbe.reader)
         echo "@@begin 1 \(nonce)"
         echo "@@uid $(id -u 2>/dev/null)"
         echo "@@os $(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d '"' | head -n 1)"
@@ -85,15 +86,17 @@ public enum InventoryProbe {
           [ -n "$qpane" ] || continue
           qcwd=$(readlink "/proc/$q/cwd" 2>/dev/null)
           qch=$(tr '\\0' '\\n' < "/proc/$q/environ" 2>/dev/null | sed -n 's/^CODEX_HOME=//p' | head -1)
-          qthread=$(tr '\\0' '\\n' < "/proc/$q/cmdline" 2>/dev/null | awk 'p == "resume" && length($0) == 36 && /^[0-9a-fA-F-]+$/ {print; exit} {p=$0}')
-          echo "${qch:-$HOME/.codex}|$qcwd|$qpane|$qthread"
+          qthread=$(tr '\\0' '\\n' < "/proc/$q/cmdline" 2>/dev/null | awk 'p == "resume" && length($0) == 36 && /^[0-9a-fA-F-]+$/ {print tolower($0); exit} {p=$0}')
+          echo "${qch:-$HOME/.codex}|$qcwd|$qpane|$qthread|$q"
         done | sort -u)
         printf '%s\\n' "$codextui" | awk -F'|' 'length($4) == 36 {print "@@codexthread " $3 " " $4}'
-        # Rollouts held open by shared Codex app-servers, as "home|cwd|mtime|path".
+        # Rollouts held open by Codex app-servers: home, cwd, mtime, path,
+        # verified thread id (or "-"), and the app-server's parent PID.
         # Newer Codex keeps the live session's rollout in a shared app-server the
         # TUI does not hold, so a pane with no fd of its own still finds its
-        # session here by (CODEX_HOME, cwd). Only session_meta.cwd is read.
-        codexsrv=$(for q in $(ps -eo pid= -o comm= 2>/dev/null | awk '$2=="codex"{print $1}'); do
+        # session here by (CODEX_HOME, cwd). Read only its metadata header.
+        codexsrv=$(for qp in $(ps -eo pid=,ppid=,comm= 2>/dev/null | awk '$3=="codex"{print $1 ":" $2}'); do
+          q=${qp%:*}; qparent=${qp#*:}
           # Scan ALL codex processes, not just tmux-pane descendants: the shared
           # app-server is often a daemon re-parented to pid 1, so it never
           # appears in the pane-descendant process list yet holds the live
@@ -101,10 +104,11 @@ public enum InventoryProbe {
           case "$(tr '\\0' ' ' < "/proc/$q/cmdline" 2>/dev/null)" in *app-server*) ;; *) continue ;; esac
           qch=$(tr '\\0' '\\n' < "/proc/$q/environ" 2>/dev/null | sed -n 's/^CODEX_HOME=//p' | head -1)
           qch=${qch:-$HOME/.codex}
-          ls -l "/proc/$q/fd" 2>/dev/null | grep -oE '/[^ ]*/sessions/[0-9]+/[0-9]+/[0-9]+/rollout-[^ ]*\\.jsonl' | sort -u | while read -r rf; do
+          codex_open_rollouts "$q" | while IFS= read -r rf; do
             [ -f "$rf" ] || continue
-            mc=$(head -n 1 "$rf" 2>/dev/null | jq -r '.payload.cwd // .cwd // empty' 2>/dev/null)
-            [ -n "$mc" ] && echo "$qch|$mc|$(stat -c %Y "$rf" 2>/dev/null)|$rf"
+            meta=$(codex_rollout_metadata "$rf")
+            mc=${meta%|*}; tid=${meta##*|}
+            [ -n "$mc" ] && echo "$qch|$mc|$(stat -c %Y "$rf" 2>/dev/null)|$rf|$tid|$qparent"
           done
         done)
         for pid in $(printf '%s\\n' "$procs" | awk '$5 !~ /^Z/ && $6 ~ /^(codex|claude|agy|node|bun|deno)$/ { print $3 }' | head -n \(maxAgentCandidates)); do
@@ -116,7 +120,8 @@ public enum InventoryProbe {
             tr '\\0\\n' '\\n ' < "/proc/$pid/cmdline" 2>/dev/null | head -n 2 | cut -c1-160 | sed 's/^/arg /'
           fi
           tr '\\0' '\\n' < "/proc/$pid/environ" 2>/dev/null | grep -E '^(CODEX_HOME|CLAUDE_CONFIG_DIR|TMUX_PANE)=' | cut -c1-300 | sed 's/^/env /'
-          echo "start $(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f20)"
+          start_ticks=$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f20)
+          echo "start $start_ticks"
           # Claude session log state — structural only (event type/subtype +
           # mtime age), never message content. Located by the process's own
           # session (see below); the newest file in the dir is wrong when
@@ -279,8 +284,11 @@ public enum InventoryProbe {
             cacct=$(jq -r '.tokens.account_id // empty' "${pch:-$HOME/.codex}/auth.json" 2>/dev/null)
             [ -n "$cpane" ] && [ -n "$cacct" ] && echo "@@account $cpane codex:$cacct"
             nsib=$(printf '%s\\n' "$codextui" | awk -F'|' -v h="${pch:-$HOME/.codex}" -v c="$pcwd" '$1==h && $2==c{print $3}' | sort -u | wc -l)
-            crf=""
-            if [ "${nsib:-0}" -le 1 ]; then
+            slot=$(printf '%s\\n' "$codextui" | awk -F'|' -v p="$pid" '$5==p{print; exit}')
+            verified=""
+            [ -n "$slot" ] && verified=$(codex_completion_source "$slot")
+            crf=${verified%|*}
+            if [ -z "$crf" ] && [ "${nsib:-0}" -le 1 ]; then
               crf=$(ls -l "/proc/$pid/fd" 2>/dev/null | grep -oE '/[^ ]*/sessions/[0-9]+/[0-9]+/[0-9]+/rollout-[^ ]*\\.jsonl' | sort -u | while read -r rf; do
                 [ -f "$rf" ] && [ -n "$pcwd" ] || continue
                 mcwd=$(head -n 1 "$rf" 2>/dev/null | jq -r '.payload.cwd // .cwd // empty' 2>/dev/null)
@@ -333,6 +341,7 @@ public enum InventoryProbe {
             fi
             cturn_at=""
             if [ -n "$cpane" ] && [ -n "$crf" ]; then
+              sampled_at=$(date +%s.%N)
               cage=$(( $(date +%s) - $(stat -c %Y "$crf" 2>/dev/null) ))
               # Last active = the last real turn event, not the file mtime (Codex
               # keeps appending thread_settings_applied while idle). Falls back
@@ -341,9 +350,23 @@ public enum InventoryProbe {
               re=$(date -d "$rts" +%s 2>/dev/null)
               cturn_at="$re"
               if [ -n "$re" ]; then echo "@@active $cpane $(( $(date +%s) - re ))"; else echo "@@active $cpane $cage"; fi
-              recent=$(tail -n 500 "$crf" 2>/dev/null | jq -rc 'if .type=="event_msg" and (.payload.type=="task_started" or .payload.type=="task_complete" or .payload.type=="turn_aborted") then "T "+.payload.type elif .type=="event_msg" and .payload.type=="token_count" then "U \\(.payload.info.last_token_usage.input_tokens // 0) \\(.payload.info.model_context_window // 0) \\(.payload.rate_limits.primary.used_percent // "-")" else empty end' 2>/dev/null)
-              cst=$(case "$(printf '%s\\n' "$recent" | grep '^T ' | tail -n 1)" in *task_started) echo working ;; *task_complete|*turn_aborted) echo idle ;; esac)
-              [ -n "$cst" ] && { echo "@@logstate $cpane $cst $cage"; logpanes="$logpanes$cpane "; }
+              recent=$(codex_recent_metadata "$crf")
+              boundary=$(printf '%s\\n' "$recent" | sed -n 's/^T //p' | tail -n 1)
+              read -r event event_at turn_id outcome <<__AGENTMUX_BOUNDARY__
+        $boundary
+        __AGENTMUX_BOUNDARY__
+              cst=$(case "$event" in task_started) echo working ;; task_complete|turn_aborted) echo idle ;; esac)
+              if [ -n "$cst" ]; then
+                printf '@@logstate %s %s %s %s %s\\n' "$cpane" "$cst" "$cage" "$event" "$event_at"
+                logpanes="$logpanes$cpane "
+              fi
+              if [ -n "$verified" ]; then
+                completed_at="-"; completed_id="-"
+                if [ "$outcome" = completed ]; then
+                  completed_at="$event_at"; completed_id="$turn_id"
+                fi
+                printf '@@codexcompletion %s %s %s %s %s %s %s\\n' "$cpane" "$pid" "$start_ticks" "${verified##*|}" "$sampled_at" "$completed_at" "$completed_id"
+              fi
               uvals=$(printf '%s\\n' "$recent" | grep '^U ' | tail -n 1 | cut -d' ' -f2-)
               [ -n "$uvals" ] && echo "@@usage $cpane $uvals"
               # Rate-limit windows for the status bar, bucketed by window length:
@@ -391,15 +414,28 @@ public enum InventoryProbe {
           [ -n "$pane" ] || continue
           # Skip panes whose activity the session log already settled — no need
           # to capture the screen for them.
-          case "$logpanes" in *" $pane "*) continue ;; esac
-          scr=$(tm capture-pane -p -t "$pane" 2>/dev/null | tail -n 24)
-          if printf '%s' "$scr" | grep -qiE '…[[:space:]]*\\([0-9]+[[:space:]]*[hms]|esc to interrupt'; then st=working
-          # A numbered selection menu with the "❯" cursor on an option is Claude
-          # waiting for the user to choose (a permission or question prompt). The
-          # cursor also starts a plain idle prompt, so this is tested before idle.
-          elif printf '%s' "$scr" | grep -qE '^[[:space:]]*❯[[:space:]]+[0-9]+\\.[[:space:]]'; then st=waiting
-          elif printf '%s' "$scr" | grep -qE '· Ready ·|^[[:space:]]*(❯|›)'; then st=idle
-          else st=unknown; fi
+          case "$logpanes" in
+            *" $pane "*) echo "@@screenstate $pane - skippedForLog"; continue ;;
+          esac
+          if scr=$(tm capture-pane -p -t "$pane" 2>/dev/null); then
+            # Working wins over a selection menu, which wins over a plain prompt.
+            st=$(printf '%s\\n' "$scr" | tail -n 24 | awk '
+              tolower($0) ~ /esc to interrupt/ { interrupt=1 }
+              /…[[:space:]]*\\([0-9]+[[:space:]]*[hHmMsS]/ { elapsed=1 }
+              /^[[:space:]]*❯[[:space:]]+[0-9]+\\.[[:space:]]/ { selection=1 }
+              /· Ready ·/ { ready=1 }
+              /^[[:space:]]*(❯|›)/ { prompt=1 }
+              END {
+                if (interrupt) print "working interrupt"
+                else if (elapsed) print "working elapsed"
+                else if (selection) print "waiting selection"
+                else if (ready) print "idle ready"
+                else if (prompt) print "idle prompt"
+                else print "unknown noSignal"
+              }')
+          else
+            st="unknown captureFailed"
+          fi
           echo "@@screenstate $pane $st"
         done
         agyprocs=$(printf '%s\\n' "$procs" | awk '$5 !~ /^Z/ && $6 == "agy" { print $1, $3 }' | head -n \(maxAgentCandidates))
@@ -516,7 +552,11 @@ public enum InventoryProbe {
                 currentAgent = nil
             } else if let rest = line.dropPrefix("@@screenstate ") {
                 let fields = rest.split(separator: " ")
-                if fields.count == 2, isID(fields[0], "%") { snapshot.screenStates[String(fields[0])] = String(fields[1]) }
+                if fields.count >= 2, isID(fields[0], "%") {
+                    let pane = String(fields[0])
+                    if fields[1] != "-" { snapshot.screenStates[pane] = String(fields[1]) }
+                    if fields.count == 3 { snapshot.screenSignals[pane] = .init(rawValue: String(fields[2])) }
+                }
             } else if let rest = line.dropPrefix("@@agentstate ") {
                 let f = rest.split(separator: " ")
                 if f.count == 2, isID(f[0], "%") { snapshot.agentStates[String(f[0])] = String(f[1]) }
@@ -536,7 +576,18 @@ public enum InventoryProbe {
                 }
             } else if let rest = line.dropPrefix("@@logstate ") {
                 let fields = rest.split(separator: " ")
-                if fields.count >= 2, isID(fields[0], "%") { snapshot.logStates[String(fields[0])] = String(fields[1]) }
+                if fields.count >= 2, isID(fields[0], "%") {
+                    let pane = String(fields[0])
+                    snapshot.logStates[pane] = String(fields[1])
+                    if fields.count == 5, let event = InventorySnapshot.CodexTurn.Event(rawValue: String(fields[3])) {
+                        let timestamp = fields[4]
+                        let valid = (20 ... 40).contains(timestamp.utf8.count)
+                            && timestamp.utf8.allSatisfy { (48 ... 57).contains($0) || "T:Z+.-".utf8.contains($0) }
+                        snapshot.codexTurns[pane] = .init(event: event, timestamp: valid ? String(timestamp) : nil)
+                    }
+                }
+            } else if let rest = line.dropPrefix("@@codexcompletion "), let sample = parseCodexCompletion(rest) {
+                snapshot.codexCompletionSamples[sample.process.pid] = sample
             } else if let rest = line.dropPrefix("@@active ") {
                 let f = rest.split(separator: " ")
                 if f.count >= 2, isID(f[0], "%"), let seconds = Int(f[1]) {
@@ -774,6 +825,25 @@ public enum InventoryProbe {
     """#
 
     // MARK: - Line parsers
+
+    private static func parseCodexCompletion(_ rest: String) -> CodexCompletionTracker.Sample? {
+        let fields = rest.split(separator: " ")
+        guard fields.count == 7, isID(fields[0], "%"), let pid = Int(fields[1]), pid > 0,
+              let ticks = Int(fields[2]), ticks > 0, let thread = UUID(uuidString: String(fields[3])),
+              let observed = Double(fields[4]), observed.isFinite, observed > 0 else { return nil }
+
+        var completion: CodexCompletionTracker.Completion?
+        if fields[5] != "-" {
+            let stamp = String(fields[5])
+            let date = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(stamp))
+                ?? (try? Date.ISO8601FormatStyle().parse(stamp))
+            if let date {
+                completion = .init(at: date, turnID: UUID(uuidString: String(fields[6])))
+            }
+        }
+        return .init(pane: String(fields[0]), process: .init(pid: pid, startTicks: ticks),
+                     threadID: thread, observedAt: Date(timeIntervalSince1970: observed), completion: completion)
+    }
 
     private static func parseContainer(_ text: String) -> InventorySnapshot.Container? {
         let fields = text.split(separator: " ")

@@ -14,7 +14,8 @@ import Foundation
 public enum CommandLog {
     public static let maxBytes: UInt64 = 50 * 1024 * 1024
 
-    nonisolated(unsafe) private static var file: RotatingLogFile?
+    private enum Stream { case commands, activity }
+    nonisolated(unsafe) private static var files: [Stream: RotatingLogFile] = [:]
     private static let queue = DispatchQueue(label: "agentmux.commandlog")
 
     // Accessed only on `queue` (serial), so safe despite ISO8601DateFormatter
@@ -36,16 +37,34 @@ public enum CommandLog {
         return dir.appendingPathComponent("remote-commands.log")
     }()
 
+    /// Activity changes have their own retention budget so normal SSH polling
+    /// does not rotate away the evidence for a Done mark.
+    public static let activityURL = url.map {
+        if $0.lastPathComponent == "remote-commands.log" {
+            return $0.deletingLastPathComponent().appendingPathComponent("activity.log")
+        }
+        return $0.deletingPathExtension().appendingPathExtension("activity.log")
+    }
+
     /// `channel` = "ssh" | "ctrl"; `context` identifies the target (host /
     /// container / client tag); `command` is the exact text sent.
     public static func log(_ channel: String, _ context: String, _ command: String) {
-        guard let url else { return }
-        let now = Date()
-        let text = command.replacingOccurrences(of: "\n", with: "⏎").replacingOccurrences(of: "\r", with: "")
+        append(.commands, channel, context, command, at: Date())
+    }
+
+    public static func activity(_ target: String, _ detail: String, at date: Date = Date()) {
+        append(.activity, "activity", target, detail, at: date)
+    }
+
+    private static func append(_ stream: Stream, _ channel: String, _ context: String, _ detail: String, at date: Date) {
+        guard let destination = stream == .activity ? activityURL : url else { return }
+        let text = detail.replacingOccurrences(of: "\n", with: "⏎").replacingOccurrences(of: "\r", with: "")
         queue.async {
-            let line = Data("\(timestamp.string(from: now)) [\(channel)] \(context) :: \(text)\n".utf8)
-            if file == nil { file = RotatingLogFile(url: url, maxBytes: maxBytes) }
-            file?.append(line)
+            let line = Data("\(timestamp.string(from: date)) [\(channel)] \(context) :: \(text)\n".utf8)
+            if files[stream] == nil {
+                files[stream] = RotatingLogFile(url: destination, maxBytes: stream == .activity ? 5 * 1024 * 1024 : maxBytes)
+            }
+            files[stream]?.append(line)
         }
     }
 }

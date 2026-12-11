@@ -131,7 +131,12 @@ docs/                  requirements, decision records, observed compatibility
   retryable or not) and `FaultTracker` reports each occurrence once.
 - **Notifications.** Activity transitions and new faults become `InboxItem`s
   (persisted in `inbox.json` beside `settings.json`), with an OS banner unless the
-  agent is on screen.
+  agent is on screen. The local log at `~/Library/Logs/AgentMux/activity.log`
+  records the previous and current activity evidence, the shared refresh time,
+  and the inbox item ID when a refresh reports Done. It also records manual marks,
+  existing Done marks that reappear, and inventory failures and recoveries.
+  Its rotation is separate from the remote command log. The activity log stores
+  status markers and timestamps without storing terminal titles or conversation text.
 - **Auto-continue.** For a retryable fault, `AppModel` schedules tries (10 s,
   1 min, 5 min; shown as a filling ring) and `AgentNudge` types the message with
   `send-keys`, after checking in the container that the agent is still in front,

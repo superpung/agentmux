@@ -17,6 +17,9 @@ The [README](../README.md) lists what AgentMux does; this page covers how some o
 
 **Done** is the review queue: it means the agent has a response for you to
 check, not that the agent should be closed. Opening a Done agent marks it seen.
+For Codex, a new successful turn in the same identified conversation creates
+one automatic Done mark, even when the turn starts and finishes between
+refreshes. A session with no identifiable rollout can still be marked by hand.
 If you need to leave before finishing the review, click **Idle** in the
 terminal's upper-left toolbar or choose **Mark as Done** from the agent's
 sidebar menu. It returns to Done until you open it again. Starting new work,
@@ -124,7 +127,7 @@ The toolbar bell (⌥⌘N) opens the inbox:
 
 | Event | When |
 |---|---|
-| Finished | A turn ended normally (working → idle). |
+| Finished | A turn ended normally. For Codex, the live conversation log confirms the completed turn. |
 | Needs you | The agent waits for input or an approval. |
 | Usage limit | The turn stopped on a usage limit; shows which one and when it resets. |
 | Stopped on an error | The turn stopped on an API error after the agent's own retries. |

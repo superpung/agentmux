@@ -324,10 +324,28 @@ public struct InventorySnapshot: Sendable, Equatable {
     /// Server-computed screen activity verdict per agent pane ("working" /
     /// "idle" / "unknown"). The screen content never leaves the container.
     public var screenStates: [String: String] = [:]
+    public enum ScreenSignal: String, Sendable {
+        case elapsed, interrupt, selection, ready, prompt, noSignal, captureFailed, skippedForLog
+    }
+    /// The rule that produced the verdict, or why the screen was not read.
+    public var screenSignals: [String: ScreenSignal] = [:]
     /// Server-computed session-log verdict per Codex pane ("working" / "idle"),
-    /// from the rollout's last task_started/task_complete. Only the verdict
-    /// leaves the container — never the conversation.
+    /// from the rollout's last task_started/task_complete/turn_aborted.
     public var logStates: [String: String] = [:]
+    public struct CodexTurn: Sendable, Equatable {
+        public enum Event: String, Sendable {
+            case started = "task_started"
+            case completed = "task_complete"
+            case aborted = "turn_aborted"
+        }
+        public let event: Event
+        public let timestamp: String?
+    }
+    /// Last Codex turn boundary in the probed log tail, for diagnostics.
+    public var codexTurns: [String: CodexTurn] = [:]
+    /// A structurally identified conversation and its latest successful turn,
+    /// keyed by the TUI's PID so another Codex in the pane cannot claim it.
+    public var codexCompletionSamples: [Int: CodexCompletionTracker.Sample] = [:]
     /// Pane id → the state the agent itself reports (Claude's per-process
     /// session record): "busy", "idle", "waiting-input" or "waiting-approval".
     public var agentStates: [String: String] = [:]

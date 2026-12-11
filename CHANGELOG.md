@@ -13,6 +13,14 @@ features and may change behavior; a patch version only fixes). Commits follow
 - An idle agent can be returned to **Done** for later review by clicking its
   status in the terminal toolbar or choosing **Mark as Done** in its sidebar
   menu. Sidebar menus also offer **Close View** without stopping the agent.
+- The local activity log records the signals that drove status changes and
+  Done marks.
+
+### Fixed
+
+- Codex **Done** marks follow new successful turns in the identified
+  conversation, so resuming a session or clearing a terminal spinner does
+  not report an old response as a new completion.
 
 ## [0.7.0] - 2026-12-09
 

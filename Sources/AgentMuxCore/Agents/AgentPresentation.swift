@@ -40,6 +40,57 @@ public struct ActivityObservation: Sendable, Equatable {
 /// "Action Required" in its title while blocked on the user; Claude Code has
 /// no verified title marker yet, so its attention states stay `unknown`.
 public enum ActivityDetector {
+    /// Resolves a pane from the same inputs used by status change diagnostics.
+    public static func observe(pane paneID: String, agent: AgentDetection, in snapshot: InventorySnapshot) -> ActivityObservation {
+        if let request = snapshot.approvals[paneID], request.agent.pid == agent.pid,
+           request.agent.startTicks == agent.startTicks {
+            return ActivityObservation(.waitingApproval, .high, "verified approval dialog")
+        }
+        let log = agent.pid.flatMap { snapshot.agents[$0] }
+        return resolve(kind: agent.kind, logEvent: log?.logEvent, logAgeSeconds: log?.logAgeSeconds,
+                       screenState: snapshot.screenStates[paneID], logState: snapshot.logStates[paneID],
+                       title: snapshot.pane(paneID)?.title, agentState: snapshot.agentStates[paneID])
+    }
+
+    /// The decision and its competing signals. Never include a pane's full
+    /// title, screen, or conversation, even when its title supplied the signal.
+    public static func diagnosticDescription(pane paneID: String, agent: AgentDetection,
+                                             in snapshot: InventorySnapshot) -> String {
+        let observation = observe(pane: paneID, agent: agent, in: snapshot)
+        let title = snapshot.pane(paneID)?.title
+        let spinner = agent.kind == .codex ? title.map { codexTitleIsWorking($0) ? "yes" : "no" } : nil
+        let screen = recorded(snapshot.screenStates[paneID], allowing: ["working", "idle", "waiting", "unknown"])
+        let screenSignal = snapshot.screenSignals[paneID]?.rawValue ?? "-"
+        let log = recorded(snapshot.logStates[paneID], allowing: ["working", "idle"])
+        let selfReported = recorded(snapshot.agentStates[paneID], allowing: ["busy", "idle", "waiting-input", "waiting-approval"])
+        let turn = snapshot.codexTurns[paneID].map { "\($0.event.rawValue)@\($0.timestamp ?? "-")" } ?? "-"
+        let verified = agent.pid.flatMap { snapshot.codexCompletionSamples[$0] }
+        let completion = verified?.completion?.at.ISO8601Format(.init(includingFractionalSeconds: true))
+        let server = snapshot.server.map { "\($0.pid)/\($0.startTime)" } ?? "-"
+        return [
+            "state=\(observation.activity.rawValue)",
+            "reason=\"\(observation.evidence)\"",
+            "confidence=\(observation.confidence.rawValue)",
+            "agent=\(agent.kind.rawValue)",
+            "pid=\(agent.pid.map(String.init) ?? "-")",
+            "start-ticks=\(agent.startTicks.map(String.init) ?? "-")",
+            "tmux=\(server)",
+            "title-spinner=\(spinner ?? "-")",
+            "screen=\(screen)/\(screenSignal)",
+            "log-state=\(log)",
+            "last-turn=\(turn)",
+            "verified-completion=\(completion ?? "-")",
+            "agent-state=\(selfReported)",
+            "last-active-age-s=\(snapshot.lastActiveSeconds[paneID].map(String.init) ?? "-")",
+            "retrying=\(snapshot.retrying.contains(paneID))",
+        ].joined(separator: " ")
+    }
+
+    private static func recorded(_ value: String?, allowing known: Set<String>) -> String {
+        guard let value else { return "-" }
+        return known.contains(value) ? value : "unrecognized"
+    }
+
     /// Resolves activity from status-only inputs. The background probe never
     /// sends screen content: for Claude it reads the session log's last event
     /// type/subtype (`logEvent`), and for any agent it reduces the screen to a
@@ -106,7 +157,7 @@ public enum ActivityDetector {
         // emitted when a turn ends; nothing newer follows it in the log (a new
         // turn would append after it), so it outranks the screen.
         if let logEvent, logEvent.hasSuffix("/turn_duration") {
-            return ActivityObservation(.idle, .high, "log: turn ended (\(logEvent))")
+            return ActivityObservation(.idle, .high, "log: turn_duration")
         }
         // The live screen reflects whether a turn is actually running — a spinner
         // or "esc to interrupt" vs the ready "❯" prompt — and the screen verdict
@@ -123,7 +174,7 @@ public enum ActivityDetector {
         // No screen signal: fall back to the log's last turn event. An assistant
         // or user last event means a turn is still in progress.
         if let logEvent, logEvent.hasPrefix("assistant") || logEvent.hasPrefix("user") {
-            return ActivityObservation(.working, .high, "log: turn in progress (\(logEvent))")
+            return ActivityObservation(.working, .high, "log: trailing assistant or user record")
         }
         return ActivityObservation(.unknown, .low, "no log or screen signal")
     }
