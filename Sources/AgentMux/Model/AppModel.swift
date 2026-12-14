@@ -1753,7 +1753,8 @@ final class AppModel {
         automations.storeRetryState(retry, for: ref, agent: plan.agent)
         let expected = AgentNudge.ExpectedStop(agent: plan.agent.agent, kind: kind, serverPID: ref.serverPID,
                                                serverStart: ref.serverStart, containerID: plan.agent.containerID,
-                                               scenario: fault?.scenario, matchText: plan.matchText)
+                                               scenario: fault?.scenario, matchText: plan.matchText,
+                                               waitingForBackgroundAgents: fault?.waitingForBackgroundAgents == true)
         let result = await AgentNudge.send(plan.message, host: state.host, target: state.target, paneID: paneID,
                                            expected: expected, quietSeconds: Self.nudgeQuietSeconds)
         // Account for a possible send even if a refresh or edit cancelled

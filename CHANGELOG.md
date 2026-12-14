@@ -8,6 +8,12 @@ features and may change behavior; a patch version only fixes). Commits follow
 
 ## [Unreleased]
 
+### Fixed
+
+- Auto-continue now detects a stalled Claude Code response even when Claude
+  is still waiting for background agents. AgentMux checks the error and
+  the input prompt again before sending the recovery message.
+
 ## [0.7.1] - 2026-12-11
 
 ### Added

@@ -48,6 +48,20 @@ class AutomationFaultScreenTests(unittest.TestCase):
             › Ask Codex to do anything
         """), "")
 
+    def test_claude_cutoff_while_waiting_for_background_agents(self):
+        error = "● API Error: The response stopped arriving. The response above may be incomplete."
+        for count in ("1 background agent", "5 background agents"):
+            wait = f"✻ Waiting for {count} to finish"
+            screen = f"{error}\n\n{wait}\n────\n❯\u00a0\n────\n esc to interrupt"
+            self.assertEqual(self.classify(screen, "claude"), "service_error background")
+            self.assertEqual(self.classify(screen + "\n❯\u00a0", "claude"), "")
+            for other in ("Retrying in 5s", "✻ Working…", "Waiting for API response"):
+                changed = screen.replace(wait, wait + "\n" + other)
+                self.assertNotIn("background", self.classify(changed, "claude"))
+            self.assertEqual(self.classify(screen.replace(error, ""), "claude"), "")
+            self.assertEqual(self.classify(screen.replace(error, "● API Error: 529 Overloaded"),
+                                           "claude"), "service_error")
+
     def test_unknown_errors_and_rate_limits_have_their_own_codes(self):
         self.assertEqual(self.classify("■ The request stopped for an unknown reason.\n"), "error")
         self.assertEqual(self.classify("■ unexpected status 429 Too Many Requests\n"), "rate_limit")

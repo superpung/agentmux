@@ -40,6 +40,8 @@ public struct AgentFault: Sendable, Hashable {
     /// When the agent's last tool call before it stopped completed, in epoch
     /// seconds (the agent's own clock), if it made one.
     public var progressAt: Int?
+    /// Claude's foreground response stopped while it waits for background agents.
+    public var waitingForBackgroundAgents = false
 
     public init(kind: Kind, code: String? = nil, resetsAt: Int? = nil, limitWindow: String? = nil,
                 occurredAt: Int? = nil, isRetryable: Bool, progressAt: Int? = nil) {
@@ -65,7 +67,7 @@ public struct AgentFault: Sendable, Hashable {
 
     /// Parses the probe's `@@fault` fields after the pane id:
     /// `<agent> <code> <quota status> <resets at> <limit window> <epoch>
-    /// <last tool call epoch>`, with `-` for unknown.
+    /// <last tool call epoch> [background]`, with `-` for unknown.
     public static func parse<S: Sequence>(_ fields: S) -> AgentFault? where S.Element == Substring {
         let f = fields.map { $0 == "-" ? nil : String($0) }
         guard f.count >= 2, let agent = f[0], let code = f[1] else { return nil }
@@ -78,9 +80,12 @@ public struct AgentFault: Sendable, Hashable {
                               limitWindow: field(4), occurredAt: occurredAt, isRetryable: false,
                               progressAt: progressAt)
         }
-        return AgentFault(kind: .error, code: code, occurredAt: occurredAt,
-                          isRetryable: code == "connection_error" || code == "service_error",
-                          progressAt: progressAt)
+        var fault = AgentFault(kind: .error, code: code, occurredAt: occurredAt,
+                               isRetryable: code == "connection_error" || code == "service_error",
+                               progressAt: progressAt)
+        fault.waitingForBackgroundAgents = agent == "claude" && code == "service_error"
+            && occurredAt != nil && field(7) == "background"
+        return fault
     }
 
     /// A short description for a notification ("Connection error",

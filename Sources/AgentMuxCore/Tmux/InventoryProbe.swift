@@ -235,14 +235,23 @@ public enum InventoryProbe {
               # error code and quota fields are read, never the message.
               pe=""; [ -n "$pts" ] && pe=$(date -d "$pts" +%s 2>/dev/null)
               if [ -n "$clpane" ] && [ -n "$cerr" ] && [ "$cerr" != "-" ]; then
+                wait_marker=""
                 case "${cerr%%,*}" in
                   server_error|unknown|overloaded_error|api_error|timeout)
                     livecode=$(tm capture-pane -p -J -t "$clpane" 2>/dev/null | agent_fault_code claude)
+                    # Only override busy for the process's own transcript.
+                    # A sibling in this directory may have a newer log.
+                    if [ "$livecode" = "service_error background" ]; then
+                      livecode=service_error
+                      if [ -n "$csid" ] && [ "$lf" = "$ccfg/projects/$cenc/$csid.jsonl" ]; then
+                        wait_marker=" background"
+                      fi
+                    fi
                     case "$livecode" in
                       connection_error|service_error|content_restricted) cerr="$livecode,${cerr#*,}" ;;
                     esac ;;
                 esac
-                echo "@@fault $clpane claude $(printf '%s' "$cerr" | tr ',' ' ') ${re:--} ${pe:--}"
+                echo "@@fault $clpane claude $(printf '%s' "$cerr" | tr ',' ' ') ${re:--} ${pe:--}$wait_marker"
               fi
               [ -n "$clpane" ] && [ -n "$re" ] && echo "@@active $clpane $(( $(date +%s) - re ))"
               # Context size = the last assistant turn's prompt (input + cached +

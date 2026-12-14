@@ -46,6 +46,10 @@ public enum ActivityDetector {
            request.agent.startTicks == agent.startTicks {
             return ActivityObservation(.waitingApproval, .high, "verified approval dialog")
         }
+        if agent.kind == .claudeCode, snapshot.agentStates[paneID] == "busy",
+           snapshot.faults[paneID]?.waitingForBackgroundAgents == true, !snapshot.retrying.contains(paneID) {
+            return ActivityObservation(.idle, .high, "claude: response stopped, waiting for background agents")
+        }
         let log = agent.pid.flatMap { snapshot.agents[$0] }
         return resolve(kind: agent.kind, logEvent: log?.logEvent, logAgeSeconds: log?.logAgeSeconds,
                        screenState: snapshot.screenStates[paneID], logState: snapshot.logStates[paneID],

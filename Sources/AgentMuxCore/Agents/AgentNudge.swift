@@ -30,9 +30,11 @@ public enum AgentNudge {
         public let containerID: String?
         public let scenario: AgentFault.Scenario?
         public let matchText: String?
+        public let waitingForBackgroundAgents: Bool
 
         public init(agent: AgentApproval.Agent, kind: AgentKind, serverPID: Int, serverStart: Int,
-                    containerID: String?, scenario: AgentFault.Scenario? = nil, matchText: String? = nil) {
+                    containerID: String?, scenario: AgentFault.Scenario? = nil, matchText: String? = nil,
+                    waitingForBackgroundAgents: Bool = false) {
             self.agent = agent
             self.kind = kind
             self.serverPID = serverPID
@@ -40,6 +42,7 @@ public enum AgentNudge {
             self.containerID = containerID
             self.scenario = scenario
             self.matchText = matchText
+            self.waitingForBackgroundAgents = waitingForBackgroundAgents
         }
     }
 
@@ -119,18 +122,25 @@ public enum AgentNudge {
         else { return nil }
         let provider = expected.kind == .codex ? "codex" : "claude"
         let process = ShellQuote.word("\(processRoot)/\(expected.agent.pid)")
-        let condition: String
+        let backgroundWait = expected.waitingForBackgroundAgents && expected.kind == .claudeCode
+            && expected.scenario == .serviceError
+        var checks: [String] = []
         if let text = expected.matchText {
             guard TerminalRuleProbe.matchText(text) == text else { return nil }
             // For a user-created rule, the exact captured text is the
             // condition. It deliberately does not inherit the legacy
             // connection/service-only restriction.
-            condition = "case \"$screen\" in *\(ShellQuote.word(text))*) ;; *) return 1 ;; esac"
-        } else {
-            guard let scenario = expected.scenario, scenario.allowsMessage else { return nil }
-            let code = scenario == .connectionError ? "connection_error" : "service_error"
-            condition = "[ \"$(printf '%s\\n' \"$screen\" | agent_fault_code \(provider))\" = \"\(code)\" ] || return 1"
+            checks.append("case \"$screen\" in *\(ShellQuote.word(text))*) ;; *) return 1 ;; esac")
         }
+        if expected.matchText == nil || backgroundWait {
+            guard let scenario = expected.scenario, scenario.allowsMessage else { return nil }
+            var code = scenario == .connectionError ? "connection_error" : "service_error"
+            if backgroundWait { code += " background" }
+            checks.append("[ \"$(printf '%s\\n' \"$screen\" | agent_fault_code \(provider))\" = \"\(code)\" ] || return 1")
+        }
+        // Esc can still interrupt Claude's background tasks after the main
+        // response stopped. Require the live cutoff and wait on both checks.
+        let escape = backgroundWait ? "esc to cancel" : "esc to (cancel|interrupt)"
         return """
         \(AgentFaultScreen.reader)
         check_stop() {
@@ -142,9 +152,9 @@ public enum AgentNudge {
           [ "$(cat "$process/comm" 2>/dev/null)" = "\(provider)" ] || return 1
           tr '\\0' '\\n' < "$process/environ" 2>/dev/null | grep -Fxq "TMUX_PANE=$pane" || return 1
           screen=$(\(tm) capture-pane -p -J -t "$pane" 2>/dev/null) || return 1
-          \(condition)
+          \(checks.joined(separator: "\n"))
           footer=$(printf '%s\\n' "$screen" | tail -n 16)
-          printf '%s\\n' "$footer" | grep -qiE 'esc to (cancel|interrupt)| · (working|waiting)( ·|$)|waiting for your approval|do you want to proceed|would you like to (run|make)' && return 1
+          printf '%s\\n' "$footer" | grep -qiE '\(escape)| · (working|waiting)( ·|$)|waiting for your approval|do you want to proceed|would you like to (run|make)' && return 1
           printf '%s\\n' "$footer" | grep -qE '^[[:space:]]*\(provider == "codex" ? "›" : "❯")'
         }
         """

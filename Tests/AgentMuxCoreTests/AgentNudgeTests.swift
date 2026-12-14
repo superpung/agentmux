@@ -53,7 +53,6 @@ import Testing
         let process = proc.appendingPathComponent("60")
         try FileManager.default.createDirectory(at: process, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        try "codex\n".write(to: process.appendingPathComponent("comm"), atomically: true, encoding: .utf8)
         var fields = Array(repeating: "0", count: 20)
         fields[0] = "S"
         fields[2] = "60"
@@ -67,7 +66,9 @@ import Testing
 
         func run(screen: String, afterTyping: String? = nil, ticks: Int = 10,
                  scenario: AgentFault.Scenario = .connectionError,
-                 matchText: String? = nil) throws -> (AgentNudge.Outcome, String) {
+                 matchText: String? = nil, backgroundWait: Bool = false) throws -> (AgentNudge.Outcome, String) {
+            let provider = backgroundWait ? "claude" : "codex"
+            try "\(provider)\n".write(to: process.appendingPathComponent("comm"), atomically: true, encoding: .utf8)
             let initial = ShellQuote.word(screen)
             let final = ShellQuote.word(afterTyping ?? screen)
             let received = dir.appendingPathComponent(UUID().uuidString)
@@ -76,7 +77,7 @@ import Testing
             case "$1" in
               display-message)
                 case "$*" in *'#{pane_current_command}'*)
-                  case "$*" in *'#{start_time}'*) echo '50 9 0 codex' ;; *) echo codex ;; esac ;;
+                  case "$*" in *'#{start_time}'*) echo '50 9 0 \(provider)' ;; *) echo \(provider) ;; esac ;;
                 *) echo @1 ;;
                 esac ;;
               list-clients) ;;
@@ -85,9 +86,11 @@ import Testing
               send-keys) printf '%s\\n' "$*" >> \(output) ;;
             esac
             """
-            let expected = AgentNudge.ExpectedStop(agent: .init(pid: 60, startTicks: ticks), kind: .codex,
+            let expected = AgentNudge.ExpectedStop(agent: .init(pid: 60, startTicks: ticks),
+                                                   kind: backgroundWait ? .claudeCode : .codex,
                                                    serverPID: 50, serverStart: 9, containerID: nil,
-                                                   scenario: scenario, matchText: matchText)
+                                                   scenario: scenario, matchText: matchText,
+                                                   waitingForBackgroundAgents: backgroundWait)
             let script = try #require(AgentNudge.script("please resume", paneID: "%1", quietSeconds: 30,
                                                         tmux: ["/bin/sh", "-c", fakeTmux, "tmux"],
                                                         expected: expected, processRoot: proc.path))
@@ -113,6 +116,24 @@ import Testing
         let userAuthorizedRestriction = try run(screen: restricted, scenario: .contentRestricted,
                                                 matchText: "This content can’t be shown")
         #expect(userAuthorizedRestriction.0 == .sent)
+
+        let waiting = """
+        ● API Error: The response stopped arriving. The response above may be incomplete.
+
+        ✻ Waiting for 1 background agent to finish
+        ─────────────────
+        ❯\u{a0}
+        ─────────────────
+        ⏵⏵ auto mode on · 1 background task · esc to interrupt
+        """
+        let typed = waiting.replacingOccurrences(of: "❯\u{a0}", with: "❯ please resume")
+        let resumed = try run(screen: waiting, afterTyping: typed, scenario: .serviceError, backgroundWait: true)
+        #expect(resumed.0 == .sent && resumed.1.contains("Enter"))
+        let working = waiting.replacingOccurrences(of: "Waiting for 1 background agent to finish", with: "Working…")
+        let recovered = try run(screen: waiting, afterTyping: working, scenario: .serviceError, backgroundWait: true)
+        #expect(recovered.0 == .changed && !recovered.1.contains("Enter"))
+        let manual = try run(screen: typed, scenario: .serviceError, backgroundWait: true)
+        #expect(manual.0 == .draft && manual.1.isEmpty)
     }
 
     @Test(.enabled(if: tmuxPath != nil)) func typesIntoAProgramButNeverAShell() throws {

@@ -97,6 +97,33 @@ import Testing
         #expect(s.faults.count == 2)
     }
 
+    @Test func onlyVerifiedClaudeCutoffCanOverrideBusy() throws {
+        let agent = AgentDetection(paneID: "%287", kind: .claudeCode, pid: 60, confidence: .high,
+                                   evidence: [], children: [])
+        let input = """
+        @@begin 1 probe
+        @@agentstate %287 busy
+        @@fault %287 claude service_error - - - 1797256818 - background
+        @@end probe
+        """
+        var snapshot = try InventoryProbe.parse(input, nonce: "probe")
+        func activity() -> AgentActivity {
+            ActivityDetector.observe(pane: "%287", agent: agent, in: snapshot).activity
+        }
+        #expect(activity() == .idle)
+        #expect(snapshot.faults["%287"]?.isRetryable == true)
+        snapshot.agentStates["%287"] = "waiting-approval"
+        #expect(activity() == .waitingApproval)
+        snapshot.agentStates["%287"] = "busy"
+        snapshot.retrying.insert("%287")
+        #expect(activity() == .working)
+        snapshot.retrying.remove("%287")
+        snapshot.faults["%287"] = fault("claude service_error - - - 1797256818 -")
+        #expect(activity() == .working)
+        snapshot.faults["%287"] = fault("claude service_error - - - - - background")
+        #expect(activity() == .working)
+    }
+
     @Test func lastToolCallTimeParses() {
         #expect(fault("claude unknown - - - 1793270956 1793270927")?.progressAt == 1_793_270_927)
         #expect(fault("claude unknown - - - 1793270956 -")?.progressAt == nil)
