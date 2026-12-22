@@ -8,6 +8,8 @@ features and may change behavior; a patch version only fixes). Commits follow
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-22
+
 ### Changed
 
 - The folder button and ⇧⌘F now open independent Files windows for the
@@ -473,7 +475,8 @@ First public release.
 - Avoids a tmux server segfault on grouped-session teardown by never destroying a
   session while its control client is attached.
 
-[Unreleased]: https://github.com/superpung/agentmux/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/superpung/agentmux/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/superpung/agentmux/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/superpung/agentmux/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/superpung/agentmux/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/superpung/agentmux/compare/v0.6.3...v0.7.0
