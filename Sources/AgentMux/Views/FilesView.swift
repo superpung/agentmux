@@ -4,14 +4,6 @@ import Highlightr
 import PDFKit
 import SwiftUI
 
-/// What a Files window browses: a folder in one target. Windows are keyed by
-/// it, so each stays on its folder whichever agent is selected later, and
-/// opening the same folder again brings its window forward.
-struct FilesWindowSpec: Codable, Hashable, Sendable {
-    var targetID: String
-    var root: String
-}
-
 /// A Files window: a two-pane browser (tree | wide preview) for one folder.
 struct FileBrowserWindow: View {
     @Environment(AppModel.self) private var model
@@ -47,6 +39,7 @@ private struct FileBrowser: View {
     @State private var opener = RemoteOpener()
     @State private var watcher = FileWatcher()
     @State private var onScreen = false
+    @State private var lastPreviewNonce: Int?
 
     init(spec: FilesWindowSpec, host: HostConfig, target: TargetConfig, deviceName: String) {
         self.spec = spec
@@ -69,7 +62,13 @@ private struct FileBrowser: View {
                             onLink: follow, onFolder: folderShown)
         }
         .background(PreviewFindRelay())
-        .background(WindowVisibility(visible: $onScreen))
+        .background(WindowVisibility(visible: $onScreen) { event in
+            switch event {
+            case .attached(let isKey): model.fileWindows.register(spec, isKey: isKey)
+            case .becameKey: model.fileWindows.register(spec, isKey: true)
+            case .closed: model.fileWindows.close(spec)
+            }
+        })
         // While the window is on screen, changes to the file shown and the
         // folder listed load by themselves.
         .task(id: WatchedPaths(file: selected, folder: cwd, onScreen: onScreen)) {
@@ -101,13 +100,12 @@ private struct FileBrowser: View {
                 }
             }
         }
-        .onAppear { applyPreviewRequest() }
-        .onChange(of: model.previewRequest) { _, _ in applyPreviewRequest() }
+        .onChange(of: model.previewRequest, initial: true) { _, request in
+            guard let request, request.spec == spec, request.nonce != lastPreviewNonce else { return }
+            lastPreviewNonce = request.nonce
+            show(request.path)
+        }
         .onChange(of: selected) { _, path in reveal(path) }
-    }
-
-    private func applyPreviewRequest() {
-        if let req = model.previewRequest, req.spec == spec { show(req.path) }
     }
 
     // MARK: Navigation
@@ -146,7 +144,7 @@ private struct FileBrowser: View {
         if contains(folder) {
             cwd = folder
         } else {
-            openWindow(value: FilesWindowSpec(targetID: spec.targetID, root: folder))
+            openWindow(value: model.fileWindows.destination(targetID: spec.targetID, root: folder))
         }
     }
 

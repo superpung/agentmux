@@ -153,6 +153,8 @@ For long unattended Claude Code runs, also set `CLAUDE_CODE_RETRY_WATCHDOG=1` in
 
 ## Files
 
+Click the folder button or press ⇧⌘F to open a new window for the selected agent. Each window keeps its own folder, selection and browsing history. To preview a path from the terminal, select it and choose **Preview … in Files** from the context menu. AgentMux uses the most recently active window for that target and working directory, opening one if needed.
+
 Browse the remote working directory with rich previews: syntax-highlighted code, Markdown, CSV/TSV, Jupyter notebooks, HTML, RTF, SVG, PDF and images. Markdown, notebooks and HTML pages show their pictures, from the container or the web. The file shown and the folder listed update by themselves when they change remotely. Word, Excel and PowerPoint (and Pages, Numbers, Keynote) show as Quick Look shows them, with a searchable Text form; audio and video play; `.gz` / `.bz2` / `.xz` files show what they hold, zip and tar archives their listing, other binaries a hex view. Rendered formats switch to their source; ⌘F finds in every text and PDF preview (on a page or web view it switches to the text), also while the file list has the keyboard. Links in a preview open: a web page in your browser, another file or folder in the window (at its `#heading` or `#L12` line), with Back and Forward to return. Open a file in a Mac app (PowerPoint for a deck, say) from the toolbar or its context menu; the app gets a read-only copy. Drag files in from Finder to upload or out to Finder to download, and create, rename or delete files and folders.
 
 ## Job progress

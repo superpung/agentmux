@@ -8,6 +8,12 @@ features and may change behavior; a patch version only fixes). Commits follow
 
 ## [Unreleased]
 
+### Changed
+
+- The folder button and ⇧⌘F now open independent Files windows for the
+  same agent. Previewing a path from the terminal reuses the most recently
+  active window for that target and working directory.
+
 ### Fixed
 
 - Auto-continue recognizes a stalled Claude Code response even when the

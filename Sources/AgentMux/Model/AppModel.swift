@@ -144,7 +144,9 @@ final class AppModel {
     }
     func toggleInspector() { inspectorVisible.toggle() }
 
-    /// A request to preview a file in the Files window. The nonce lets the same
+    @ObservationIgnored var fileWindows = FilesWindowRegistry()
+
+    /// A request to preview a file in one Files window. The nonce lets the same
     /// path be re-requested; a view observes this and opens the window.
     struct PreviewRequest: Equatable, Sendable { var spec: FilesWindowSpec; var path: String; var nonce: Int }
     private(set) var previewRequest: PreviewRequest?
@@ -155,15 +157,15 @@ final class AppModel {
         previewRequest = PreviewRequest(spec: spec, path: path, nonce: previewNonce)
     }
 
-    /// The Files window for a pane: its agent's working directory.
-    func filesSpec(for ref: PaneRef) -> FilesWindowSpec? {
-        let root = [agentEntry(ref)?.space.path, paneEntry(ref)?.space.path].compactMap { $0 }.first { !$0.isEmpty }
-        return root.map { FilesWindowSpec(targetID: ref.targetID, root: $0) }
+    private func filesRoot(for ref: PaneRef) -> String? {
+        [agentEntry(ref)?.space.path, paneEntry(ref)?.space.path].compactMap { $0 }.first { !$0.isEmpty }
     }
 
-    /// The Files window for the selected agent, if any.
-    var selectedFilesSpec: FilesWindowSpec? {
-        selection.flatMap(filesSpec(for:))
+    var canOpenFiles: Bool { selection.flatMap(filesRoot(for:)) != nil }
+
+    func newFilesSpec() -> FilesWindowSpec? {
+        guard let ref = selection, let root = filesRoot(for: ref) else { return nil }
+        return FilesWindowSpec(targetID: ref.targetID, root: root)
     }
 
     /// A path selected in `ref`'s terminal: resolve it (relative paths against
@@ -174,16 +176,15 @@ final class AppModel {
         let path: String
         if trimmed.hasPrefix("/") {
             path = trimmed
-        } else if let cwd = agentEntry(ref)?.space.path ?? paneEntry(ref)?.space.path, !cwd.isEmpty {
+        } else if let cwd = filesRoot(for: ref) {
             path = (cwd as NSString).appendingPathComponent(trimmed)
         } else {
             path = trimmed
         }
         if selection != ref { select(ref) }
         // Without a known cwd, browse the folder the path is in.
-        let spec = filesSpec(for: ref)
-            ?? FilesWindowSpec(targetID: ref.targetID, root: (path as NSString).deletingLastPathComponent)
-        requestFilePreview(path, in: spec)
+        let root = filesRoot(for: ref) ?? (path as NSString).deletingLastPathComponent
+        requestFilePreview(path, in: fileWindows.destination(targetID: ref.targetID, root: root))
     }
     private var releasedOrphans: Set<String> = []
     @ObservationIgnored private let notifier = Notifier()

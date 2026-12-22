@@ -1,3 +1,4 @@
+import AgentMuxCore
 import AppKit
 import GhosttyTerminal
 import SwiftUI
@@ -184,16 +185,15 @@ private struct KeyboardShortcutsButton: View {
     }
 }
 
-/// Opens the Files window for the selected agent's folder (or brings it
-/// forward); it then stays on that folder whatever is selected next.
+/// Each invocation opens an independent browser for the selected agent.
 private struct OpenFilesButton: View {
     @Environment(\.openWindow) private var openWindow
     let model: AppModel
 
     var body: some View {
-        Button("Files") { if let spec = model.selectedFilesSpec { openWindow(value: spec) } }
+        Button("New Files Window") { if let spec = model.newFilesSpec() { openWindow(value: spec) } }
             .shortcut(.files)
-            .disabled(model.selectedFilesSpec == nil)
+            .disabled(!model.canOpenFiles)
     }
 }
 

@@ -19,10 +19,10 @@ struct RootView: View {
                     // are hidden on the dashboard (nothing selected).
                     if model.selection != nil {
                         ToolbarItem(placement: .primaryAction) {
-                            Button { if let spec = model.selectedFilesSpec { openWindow(value: spec) } } label: {
-                                Label("Files", systemImage: "folder")
+                            Button { if let spec = model.newFilesSpec() { openWindow(value: spec) } } label: {
+                                Label("New Files Window", systemImage: "folder")
                             }
-                            .help("Browse this agent's files")
+                            .help("Browse this agent’s files in a new window")
                         }
                         ToolbarItem(placement: .primaryAction) {
                             Button { if let spec = model.newTerminalSpec() { openWindow(value: spec) } } label: {

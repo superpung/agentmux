@@ -111,7 +111,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .nextAgent: "Next Agent"
         case .previousAgent: "Previous Agent"
         case .zoom: model.isZoomed ? "Show All Agents" : "Zoom Agent"
-        case .files: "Files"
+        case .files: "New Files Window"
         case .newTerminal: "New Terminal"
         case .launchAgent: "Launch Agent"
         case .openInWindow: "Open in New Window"
@@ -148,7 +148,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         switch self {
         case .commandPalette: return false
         case .zoom: return model.isTiled
-        case .files: return model.selectedFilesSpec != nil
+        case .files: return model.canOpenFiles
         case .newTerminal, .closeView: return selection != nil
         case .openInWindow:
             return selection.map { model.terminal(for: $0) != nil && !model.poppedOut.contains($0) } ?? false
@@ -187,7 +187,7 @@ struct CommandRunner {
         case .nextAgent: model.selectAdjacentAgent(1)
         case .previousAgent: model.selectAdjacentAgent(-1)
         case .zoom: model.toggleZoom()
-        case .files: if let spec = model.selectedFilesSpec { openWindow(value: spec) }
+        case .files: if let spec = model.newFilesSpec() { openWindow(value: spec) }
         case .newTerminal: if let spec = model.newTerminalSpec() { openWindow(value: spec) }
         case .launchAgent: model.showLaunch = true
         case .openInWindow:
