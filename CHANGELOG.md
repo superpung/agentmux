@@ -16,6 +16,8 @@ features and may change behavior; a patch version only fixes). Commits follow
 
 ### Fixed
 
+- Fixed a crash when scrolling through Markdown previews with tables
+  inside block quotes on macOS 15. Tables also retain an empty final cell.
 - Auto-continue recognizes a stalled Claude Code response even when the
   update notice or background task list is visible. Opening an agent in
   AgentMux no longer delays the retry as if you had typed in the terminal.

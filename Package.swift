@@ -39,6 +39,10 @@ let package = Package(
             name: "AgentMuxCoreTests",
             dependencies: ["AgentMuxCore"]
         ),
+        .testTarget(
+            name: "AgentMuxTests",
+            dependencies: ["AgentMux"]
+        ),
     ],
     swiftLanguageModes: [.v6]
 )

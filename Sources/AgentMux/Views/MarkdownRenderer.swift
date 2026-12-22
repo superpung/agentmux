@@ -250,7 +250,9 @@ enum MarkdownRenderer {
 
         mutating func finish() -> NSAttributedString {
             closeRow()
-            if out.string.hasSuffix("\n") {
+            // An empty final cell owns only its newline. Keep its paragraph
+            // so TextKit still has a cell to lay out and draw.
+            if out.string.hasSuffix("\n") && !(table != nil && out.string.hasSuffix("\n\n")) {
                 out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1))
             }
             return out
@@ -264,7 +266,9 @@ enum MarkdownRenderer {
             if table == nil {
                 let t = Self.fullWidth(NSTextTable())
                 t.numberOfColumns = max(1, intent.columns.count)
-                t.collapsesBorders = true
+                // On macOS 15, border collapsing can send -table to a plain
+                // NSTextBlock when redrawing a table inside a quote.
+                t.collapsesBorders = false
                 t.hidesEmptyCells = false
                 t.setWidth(indent, type: .absoluteValueType, for: .margin, edge: .minX)
                 t.setWidth(Style.paragraphGap, type: .absoluteValueType, for: .margin, edge: .maxY)
@@ -309,7 +313,12 @@ enum MarkdownRenderer {
             guard let state = table else { return style }
             let cell = NSTextTableBlock(table: state.table, startingRow: state.row, rowSpan: 1,
                                         startingColumn: column, columnSpan: 1)
-            cell.setWidth(1, type: .absoluteValueType, for: .border)
+            // Each cell owns its bottom and right edges. Draw the other two
+            // only on the perimeter so shared grid lines stay one point wide.
+            cell.setWidth(1, type: .absoluteValueType, for: .border, edge: .maxX)
+            cell.setWidth(1, type: .absoluteValueType, for: .border, edge: .maxY)
+            if column == 0 { cell.setWidth(1, type: .absoluteValueType, for: .border, edge: .minX) }
+            if state.row == 0 { cell.setWidth(1, type: .absoluteValueType, for: .border, edge: .minY) }
             cell.setBorderColor(.separatorColor)
             cell.setWidth(4, type: .absoluteValueType, for: .padding, edge: .minY)
             cell.setWidth(4, type: .absoluteValueType, for: .padding, edge: .maxY)
