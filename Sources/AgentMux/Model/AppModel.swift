@@ -1737,6 +1737,7 @@ final class AppModel {
             return
         }
         if let typed = terminals[ref]?.lastInputAt, Date().timeIntervalSince(typed) < Double(Self.nudgeQuietSeconds) {
+            CommandLog.activity(state.id, "pane=\(paneID) event=auto-send-deferred reason=local-input")
             startNudge(state, ref: ref, fault: fault, plan: plan, attempt: attempt, after: .seconds(Self.nudgeQuietSeconds))
             return
         }
@@ -1756,7 +1757,10 @@ final class AppModel {
                                                scenario: fault?.scenario, matchText: plan.matchText,
                                                waitingForBackgroundAgents: fault?.waitingForBackgroundAgents == true)
         let result = await AgentNudge.send(plan.message, host: state.host, target: state.target, paneID: paneID,
-                                           expected: expected, quietSeconds: Self.nudgeQuietSeconds)
+                                           expected: expected, quietSeconds: Self.nudgeQuietSeconds,
+                                           mirrorTag: terminals[ref]?.clientTag)
+        let outcome = (try? result.get())?.rawValue ?? "remote-failure"
+        CommandLog.activity(state.id, "pane=\(paneID) event=auto-send attempt=\(attempt) outcome=\(outcome)")
         // Account for a possible send even if a refresh or edit cancelled
         // this task while the remote command was running.
         let saved = automations.retryState(for: ref, agent: plan.agent)

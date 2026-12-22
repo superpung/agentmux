@@ -9,6 +9,21 @@ enum AgentFaultScreen {
           gsub(/\302\240/, " ", line)
           sub(/^[[:space:]]+/, "", line)
           sub(/[[:space:]]+$/, "", line)
+          # Claude can put the updater beside the spinner or on its own
+          # line. Strip only that notice, never arbitrary intervening output.
+          if (cutoff && !wait_prompt)
+            sub(/[[:space:]]*(✔|✓) Update installed · Restart to update$/, "", line)
+          # The task switcher below the input box uses the same bullet as
+          # an assistant reply. Only discount rows in that specific footer.
+          if (agent == "claude" && prompt && NR == prompt+1 && line ~ /^──/) below_input=1
+          if (below_input && $0 ~ /^[[:space:]]+/) {
+            if (line == "● main") {
+              task_list=1
+              task_rows++
+              next
+            }
+            if (task_list && line ~ /^(◯|○) /) task_rows++
+          }
           # Claude keeps reporting busy after a stream cutoff if a background
           # agent is still running. Require the live wait directly below the
           # error, followed by the input prompt, not an old wait in history.
@@ -24,6 +39,7 @@ enum AgentFaultScreen {
           if (line ~ /^(›|❯)([[:space:]]|$)/) {
             previous_prompt=prompt
             prompt=NR
+            below_input=task_list=task_rows=0
           }
           if (line ~ /^(ⓘ|ℹ)?[[:space:]]*This content can[^[:space:]]*t be shown$/) {
             code="content_restricted"
@@ -61,7 +77,7 @@ enum AgentFaultScreen {
         # A newer submitted prompt can leave the previous fault in scrollback.
         END {
           if (code != "" && fault_line > previous_prompt)
-            print code (wait_prompt && NR-wait_prompt < 16 ? " background" : "")
+            print code (wait_prompt && NR-wait_prompt-task_rows < 16 ? " background" : "")
         }
       '
     }

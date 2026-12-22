@@ -62,6 +62,23 @@ class AutomationFaultScreenTests(unittest.TestCase):
             self.assertEqual(self.classify(screen.replace(error, "● API Error: 529 Overloaded"),
                                            "claude"), "service_error")
 
+    def test_claude_cutoff_with_updater_and_task_switcher(self):
+        error = "● API Error: The response stopped arriving. The response above may be incomplete."
+        wait = "✻ Waiting for 2 background agents to finish"
+        prompt = "❯\u00a0Resend your message to try again"
+        tasks = "\n  ● main" + "\n  ◯ general-purpose  waiting on 1 shell" * 3
+        for notice in ("", "\n             ✔ Update installed · Restart to update",
+                       "   ✓ Update installed · Restart to update"):
+            screen = (f"{error}\n\n{wait}{notice}\n──── agent ─\n{prompt}\n────\n"
+                      "    Opus 5.5 high │ ctx 38%\n  ⏵⏵ auto mode on · 3 background tasks · ↓ to manage\n")
+            for footer in ("", tasks):
+                self.assertEqual(self.classify(screen + footer, "claude"), "service_error background")
+            self.assertEqual(self.classify(screen + tasks + "\n● New response", "claude"), "")
+            self.assertEqual(self.classify(screen + tasks + "\n❯ ", "claude"), "")
+            self.assertEqual(self.classify(screen.replace(wait, wait + "\n● main") + tasks, "claude"), "")
+            for retry in ("Retrying in 5s", "Waiting for API response", "will retry in 1m"):
+                self.assertNotIn("background", self.classify(screen + tasks + "\n" + retry, "claude"))
+
     def test_unknown_errors_and_rate_limits_have_their_own_codes(self):
         self.assertEqual(self.classify("■ The request stopped for an unknown reason.\n"), "error")
         self.assertEqual(self.classify("■ unexpected status 429 Too Many Requests\n"), "rate_limit")

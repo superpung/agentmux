@@ -64,7 +64,7 @@ import Testing
         let connection = "■ Stream disconnected before completion: connection reset by peer\n›\n"
         let restricted = "ⓘThis content can’t be shown\n›\n"
 
-        func run(screen: String, afterTyping: String? = nil, ticks: Int = 10,
+        func run(screen: String, attributes: String? = nil, afterTyping: String? = nil, ticks: Int = 10,
                  scenario: AgentFault.Scenario = .connectionError,
                  matchText: String? = nil, backgroundWait: Bool = false) throws -> (AgentNudge.Outcome, String) {
             let provider = backgroundWait ? "claude" : "codex"
@@ -82,6 +82,7 @@ import Testing
                 esac ;;
               list-clients) ;;
               capture-pane)
+                if [ "$2" = "-e" ]; then printf '%s' \(ShellQuote.word(attributes ?? screen)); exit 0; fi
                 if [ -e \(output) ]; then printf '%s' \(final); else printf '%s' \(initial); fi ;;
               send-keys) printf '%s\\n' "$*" >> \(output) ;;
             esac
@@ -134,6 +135,78 @@ import Testing
         #expect(recovered.0 == .changed && !recovered.1.contains("Enter"))
         let manual = try run(screen: typed, scenario: .serviceError, backgroundWait: true)
         #expect(manual.0 == .draft && manual.1.isEmpty)
+
+        // Claude 2.1.332. capture-pane -e preserves the dim placeholder,
+        // while -J includes the task switcher and the updater as plain text.
+        let placeholder = "Resend your message to try again"
+        let prompt = "❯\u{a0}\(placeholder)"
+        let screen = """
+        ● API Error: The response stopped arriving. The response above may be incomplete.
+
+        ✻ Waiting for 2 background agents to finish
+                                     ✔ Update installed · Restart to update
+        ───────────────── agent ─
+        \(prompt)
+        ─────────────────────────
+            Opus 5.5 high │ ctx 38%
+          ⏵⏵ auto mode on · 3 background tasks · ↓ to manage
+
+          ● main
+          ◯ general-purpose  waiting on 1 shell
+          ◯ general-purpose  Searching
+          ◯ general-purpose  Checking
+        """
+        for pane in [screen, screen + String(repeating: "\n  ◯ general-purpose  Working", count: 14)] {
+            let styled = pane.replacingOccurrences(of: prompt, with: "\u{1b}[39m❯\u{a0}\u{1b}[2m\(placeholder)\u{1b}[0m")
+            let submitted = pane.replacingOccurrences(of: prompt, with: "❯ please resume")
+            let send = try run(screen: pane, attributes: styled, afterTyping: submitted,
+                               scenario: .serviceError, backgroundWait: true)
+            #expect(send.0 == .sent && send.1 == "send-keys -t %1 -l -- please resume\nsend-keys -t %1 Enter\n")
+            let approval = try run(screen: pane, attributes: styled, afterTyping: submitted + "\nDo you want to proceed?",
+                                   scenario: .serviceError, backgroundWait: true)
+            #expect(approval.0 == .changed && !approval.1.contains("Enter"))
+        }
+        let plain = try run(screen: screen, scenario: .serviceError, backgroundWait: true)
+        #expect(plain.0 == .draft && plain.1.isEmpty)
+    }
+
+    @Test(.enabled(if: tmuxPath != nil)) func freshMirrorDoesNotRestartTheCountdown() throws {
+        let tmux = [Self.tmuxPath!, "-L", "agentmux-nudge-\(UUID().uuidString.prefix(8))", "-f", "/dev/null"]
+        let command = ShellQuote.command(tmux)
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent("nudge-\(UUID().uuidString)")
+        defer {
+            _ = try? Self.sh(command + " kill-server")
+            try? FileManager.default.removeItem(at: out)
+        }
+        let pane = try Self.sh(command + " new-session -d -P -F '#{pane_id}' -s t "
+                               + ShellQuote.word("cat > " + ShellQuote.word(out.path)))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let tag = "abc123"
+        let session = RemoteCommand.groupedSessionName(clientTag: tag)
+        let client = Process()
+        client.executableURL = URL(fileURLWithPath: tmux[0])
+        client.arguments = Array(tmux.dropFirst()) + ["-C", "new-session", "-s", session, "-t", "t"]
+        client.environment = ProcessInfo.processInfo.environment.filter { $0.key != "TMUX" }
+        client.standardInput = Pipe()
+        client.standardOutput = FileHandle.nullDevice
+        try client.run()
+        defer { if client.isRunning { client.terminate() } }
+        let list = command + " list-clients -F '#{client_control_mode} #{session_name}'"
+        for _ in 0..<40 {
+            if try Self.sh(list).contains("1 \(session)") { break }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        try #require(try Self.sh(list).contains("1 \(session)"))
+        func send(_ mirror: String?) throws -> AgentNudge.Outcome {
+            let script = try #require(AgentNudge.script("continue", paneID: pane, quietSeconds: 30,
+                                                       tmux: tmux, mirrorTag: mirror))
+            return try AgentNudge.parse(Self.sh(script, remote: true)).get()
+        }
+        #expect(try send(nil) == .busy)
+        #expect(try send("different") == .busy)
+        #expect(try send(tag) == .sent)
+        Thread.sleep(forTimeInterval: 0.2)
+        #expect(try String(contentsOf: out, encoding: .utf8) == "continue\n")
     }
 
     @Test(.enabled(if: tmuxPath != nil)) func typesIntoAProgramButNeverAShell() throws {

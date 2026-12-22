@@ -8,6 +8,12 @@ features and may change behavior; a patch version only fixes). Commits follow
 
 ## [Unreleased]
 
+### Fixed
+
+- Auto-continue recognizes a stalled Claude Code response even when the
+  update notice or background task list is visible. Opening an agent in
+  AgentMux no longer delays the retry as if you had typed in the terminal.
+
 ## [0.7.2] - 2026-12-14
 
 ### Fixed

@@ -57,7 +57,8 @@ public enum AgentNudge {
     }
 
     public static func send(_ message: String, host: HostConfig, target: TargetConfig, paneID: String,
-                            expected: ExpectedStop, quietSeconds: Int = 30) async -> Result<Outcome, RemoteFailure> {
+                            expected: ExpectedStop, quietSeconds: Int = 30,
+                            mirrorTag: String? = nil) async -> Result<Outcome, RemoteFailure> {
         guard target.access.allowsAttach, target.kind != .docker || expected.containerID != nil else {
             return .success(.changed)
         }
@@ -66,7 +67,8 @@ public enum AgentNudge {
         let tmux: TmuxInvocation
         do { tmux = try pinnedTarget.executionContext().tmux }
         catch { return .failure(RemoteFailure(.remoteCommandFailed, detail: "\(error)")) }
-        guard let script = script(message, paneID: paneID, quietSeconds: quietSeconds, tmux: tmux.argv, expected: expected) else {
+        guard let script = script(message, paneID: paneID, quietSeconds: quietSeconds, tmux: tmux.argv,
+                                  expected: expected, mirrorTag: mirrorTag) else {
             return .failure(RemoteFailure(.remoteCommandFailed, detail: "invalid pane id or message"))
         }
         return await RemoteScript.run(script, host: host, target: pinnedTarget, timeoutSeconds: 20).flatMap(parse)
@@ -75,9 +77,10 @@ public enum AgentNudge {
     /// The shell script behind `send`, or nil for a bad pane id or message
     /// (empty, multi-line or too long).
     static func script(_ message: String, paneID: String, quietSeconds: Int, tmux argv: [String],
-                       expected: ExpectedStop? = nil, processRoot: String = "/proc") -> String? {
+                       expected: ExpectedStop? = nil, processRoot: String = "/proc", mirrorTag: String? = nil) -> String? {
         guard TmuxQuote.id(paneID) != nil, paneID.hasPrefix("%"), let text = validatedMessage(message) else { return nil }
         let tm = ShellQuote.command(argv)
+        let mirror = mirrorTag.map { RemoteCommand.groupedSessionName(clientTag: $0) } ?? ""
         let guarded = expected != nil
         let check: String
         if let expected {
@@ -95,7 +98,13 @@ public enum AgentNudge {
         # Someone typed into this window recently, in a terminal attached to it.
         win=$(\(tm) display-message -p -t "$pane" '#{window_id}' 2>/dev/null)
         now=$(date +%s)
-        recent=$(\(tm) list-clients -F '#{client_activity} #{window_id}' 2>/dev/null | awk -v w="$win" -v n="$now" -v q=\(quietSeconds) '$2==w && n-$1<q' | head -n 1)
+        # Our mirror records the attach time as activity. The app checks its
+        # keys and pastes locally. Keep the quiet period for every other client.
+        recent=$(\(tm) list-clients -F '#{client_activity} #{window_id} #{client_control_mode} #{session_name}' 2>/dev/null |
+          awk -v w="$win" -v n="$now" -v q=\(quietSeconds) -v mirror=\(ShellQuote.word(mirror)) '
+            mirror != "" && $3 == 1 && $4 == mirror { next }
+            $2 == w && n-$1 < q { print "busy"; exit }
+          ')
         [ -n "$recent" ] && { echo "BUSY"; exit 0; }
         # Unsent text in the input line (the last "❯" / "›" prompt line). Dim
         # text there is the agent's own placeholder or suggestion, not a draft,
@@ -141,6 +150,11 @@ public enum AgentNudge {
         // Esc can still interrupt Claude's background tasks after the main
         // response stopped. Require the live cutoff and wait on both checks.
         let escape = backgroundWait ? "esc to cancel" : "esc to (cancel|interrupt)"
+        // The classifier already checked the prompt position for a background
+        // wait. Keep all rows from that cutoff, even with a long task list.
+        let footer = backgroundWait
+            ? #"awk '/API Error:/{s=""} {s=s $0 "\n"} END{printf "%s",s}'"#
+            : "tail -n 16"
         return """
         \(AgentFaultScreen.reader)
         check_stop() {
@@ -153,7 +167,7 @@ public enum AgentNudge {
           tr '\\0' '\\n' < "$process/environ" 2>/dev/null | grep -Fxq "TMUX_PANE=$pane" || return 1
           screen=$(\(tm) capture-pane -p -J -t "$pane" 2>/dev/null) || return 1
           \(checks.joined(separator: "\n"))
-          footer=$(printf '%s\\n' "$screen" | tail -n 16)
+          footer=$(printf '%s\\n' "$screen" | \(footer))
           printf '%s\\n' "$footer" | grep -qiE '\(escape)| · (working|waiting)( ·|$)|waiting for your approval|do you want to proceed|would you like to (run|make)' && return 1
           printf '%s\\n' "$footer" | grep -qE '^[[:space:]]*\(provider == "codex" ? "›" : "❯")'
         }
